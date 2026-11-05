@@ -229,10 +229,15 @@ class ResultStore:
 
     def __init__(self):
         self._lock = threading.Lock()
-        # Separate storage for cloud-pulled entries (most-recent wins)
+        # Separate storage for cloud-pulled entries (highest-confidence wins)
         self._cloud: dict = {"tent": None, "mannequin": None}
         # Storage for best GD backups per label (highest-confidence wins)
         self._gd_best: dict = {"tent": None, "mannequin": None}
+        # Wall-clock time of the most recent cloud update per label, regardless
+        # of whether it replaced the displayed entry. Lets callers ask "is the
+        # cloud actively producing results for this label right now" (used to
+        # stand down the redundant local GD pass once it is).
+        self._cloud_updated_at: dict = {"tent": None, "mannequin": None}
 
     def update(self, label: LabelType, assignment: dict, roi: ROI, classification: Classification, model_source: str = "", gemini_reason: str = "", meta_filename: str = None):
        """Update the store.
@@ -259,14 +264,30 @@ class ResultStore:
                 print_yellow(f"[result_store] Received unknown label: {label}")
                 return
 
-            # Cloud entries win unconditionally (most-recent cloud_pull overrides anything)
+            # Cloud entries: kept only if confidence is >= the current cloud best for
+            # this label (>= rather than > so an equally-confident, more-recent
+            # sighting still refreshes the displayed image/timestamp). This used to be
+            # "most-recent cloud_pull overrides anything", which let a low-confidence
+            # detection silently replace a high-confidence one -- contradicting this
+            # method's own "canonical cloud best" framing.
             if model_source and 'cloud' in model_source:
-                self._cloud[lbl] = entry
+                self._cloud_updated_at[lbl] = time.time()
                 try:
                     conf = float(classification.label[1]) if classification is not None else 0.0
                 except Exception:
                     conf = 0.0
-                print(f"[result_store] Updated cloud {lbl} (conf={conf:.3f}, model={model_source})")
+                prev = self._cloud.get(lbl)
+                prev_conf = -1.0
+                if prev is not None and len(prev) >= 3 and prev[2] is not None:
+                    try:
+                        prev_conf = float(prev[2].label[1])
+                    except Exception:
+                        prev_conf = -1.0
+                if prev is None or conf >= prev_conf:
+                    self._cloud[lbl] = entry
+                    print(f"[result_store] Updated cloud {lbl} (conf={conf:.3f}, model={model_source})")
+                else:
+                    print(f"[result_store] Kept existing cloud {lbl} (conf={prev_conf:.3f}) over new {conf:.3f}")
                 return
 
             # GD backup: keep only the highest-confidence GD backup for this label
@@ -291,6 +312,7 @@ class ResultStore:
 
             # Fallback: treat other model sources as cloud entries
             self._cloud[lbl] = entry
+            self._cloud_updated_at[lbl] = time.time()
             print(f"[result_store] Updated cloud-like {lbl} (model={model_source})")
 
     def get_mannequin(self):
@@ -301,6 +323,22 @@ class ResultStore:
     def get_tent(self):
         with self._lock:
             return self._cloud.get('tent') or self._gd_best.get('tent')
+
+    def both_cloud_fresh(self, max_age_s: float) -> bool:
+        """True when both labels have a cloud result newer than max_age_s.
+
+        Used to stand down the redundant local GroundingDINO pass once the
+        cloud is confirmed actively producing results for everything it could
+        find in a frame - GD's single detection pass can't selectively skip
+        just one label, so this is necessarily an all-or-nothing gate.
+        """
+        with self._lock:
+            now = time.time()
+            for lbl in ("tent", "mannequin"):
+                ts = self._cloud_updated_at.get(lbl)
+                if ts is None or (now - ts) > max_age_s:
+                    return False
+            return True
 
     def clear(self):
         """Reset all in-memory best results (cloud-pulled and GD backup)."""
@@ -888,6 +926,39 @@ class MapCommandHandler(BaseHTTPRequestHandler):
                 self._json_response(200, result)
                 return
 
+            # --- Mapping progress + partial map --------------------------
+            # Both must sit above the fallthrough below: do_GET never 404s, so
+            # any route added after it returns the mapping-status body instead
+            # and is silently unreachable.
+            if path == '/api/mapping/progress':
+                self._json_response(200, self.mapper.get_progress())
+                return
+
+            if path == '/api/mapping/preview':
+                # The partial map: everything placed so far, unblended. Written
+                # atomically by the stitcher, so a read here is either the
+                # previous complete preview or the new one, never a torn file.
+                preview = getattr(self.mapper, 'preview_path', None)
+                try:
+                    data = Path(preview).read_bytes() if preview else None
+                except OSError:
+                    data = None
+                if not data:
+                    self._json_response(404, {
+                        "error": "no preview yet",
+                        "detail": "a preview appears once the stitch starts placing images",
+                    })
+                    return
+                self.send_response(200)
+                self.send_header('Content-type', 'image/jpeg')
+                self.send_header('Content-Length', str(len(data)))
+                # Polled every few seconds while a stitch runs, and the path is
+                # reused across runs, so it must never come from cache.
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
             # Default: mapping status (backwards compatibility)
             response = {
                 "mapping_running": self.mapper.mapping_running,
@@ -1256,6 +1327,20 @@ class MapCommandHandler(BaseHTTPRequestHandler):
                 except Exception as e:
                     response = {"status": "error", "message": f"Failed to clear cloud: {e}"}
                     print_red(f"[api] clear_cloud failed: {e}")
+            elif command == 'clear_gs':
+                try:
+                    work_client = getattr(self.mapper, 'work_client', None)
+                    if work_client is None:
+                        response = {"status": "error", "message": "work_client not available"}
+                    else:
+                        gs_resp = work_client.clear_gs()
+                        if 200 <= gs_resp.status_code < 300:
+                            response = {"status": "success", "message": "Ground server cleared"}
+                        else:
+                            response = {"status": "error", "message": f"Ground server returned status {gs_resp.status_code}"}
+                except Exception as e:
+                    response = {"status": "error", "message": f"Failed to clear ground server: {e}"}
+                    print_red(f"[api] clear_gs failed: {e}")
             elif command == 'send_to_autopilot':
                 meta_filename = data.get('meta_filename')
                 vision_client = getattr(self, 'vision_client', None)

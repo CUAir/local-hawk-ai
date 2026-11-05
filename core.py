@@ -1,4 +1,4 @@
-from communication.work_client import WorkClient
+from communication.work_client import WorkClient, telemetry_fields
 from models.classifiers import ImageNet
 from models.detectors import MaskRCNN
 from vision.detectors.abstract_detector import AbstractDetector
@@ -6,6 +6,7 @@ from vision.classifiers.abstract_classifier import AbstractClassifier
 from constructs.classification import Classification, LabelType
 from constructs.roi import ROI
 import argparse
+import math
 import PIL.Image as Image
 from multiprocessing import Process
 import socket
@@ -33,6 +34,52 @@ from constructs.geotagging import geotag_candidate
 header = print_green
 
 logger = logging.getLogger(__name__)
+
+
+# --- Autopilot send: ground-test altitude fallback ---------------------------
+# geotag_candidate() returns None when location.alt <= 0 (constructs/geotagging.py),
+# because the nadir projection scales ground offset linearly with altitude: at 0 m
+# every pixel in the frame collapses onto the aircraft's own position. Meanwhile
+# mini-plane-system reports MAVLink relative_alt (pixhawk/pixhawk.py), which sits at
+# ~0 on the bench, so the manual "Send to Autopilot" button could never fire on the
+# ground.
+#
+# When the reported AGL is non-positive we substitute a nominal altitude so the send
+# still goes through. The resulting lat/lon is a TEST coordinate, not a real fix --
+# its offset from the aircraft is fabricated from this constant. Set
+# HAWKAI_FALLBACK_ALT_M=0 to restore the strict on-ground refusal.
+DEFAULT_FALLBACK_AGL_M = 30.0
+
+
+def _fallback_agl_m() -> float:
+    """Configured stand-in AGL in metres, or 0.0 when the fallback is disabled."""
+    try:
+        value = float(os.environ.get("HAWKAI_FALLBACK_ALT_M", DEFAULT_FALLBACK_AGL_M))
+    except (TypeError, ValueError):
+        return DEFAULT_FALLBACK_AGL_M
+    return value if math.isfinite(value) and value > 0.0 else 0.0
+
+
+def _resolve_agl(alt_raw):
+    """Return (altitude_m, substituted) for the autopilot projection.
+
+    `substituted` is True when the telemetry altitude was unusable (non-positive,
+    missing or non-finite) and the fallback stood in for it. When the fallback is
+    disabled the unusable value is passed through so geotag_candidate() still
+    refuses the projection.
+    """
+    try:
+        alt = float(alt_raw)
+    except (TypeError, ValueError):
+        alt = 0.0
+    if not math.isfinite(alt):
+        alt = 0.0
+    if alt > 0.0:
+        return alt, False
+    fallback = _fallback_agl_m()
+    if fallback <= 0.0:
+        return alt, False
+    return fallback, True
 
 
 def _compute_target_geolocation(assignment: dict, bbox: list, image_path) -> tuple:
@@ -134,6 +181,9 @@ MAX_BOX_FRACTION = 0.5
 # Mapping pipeline constants (mirrors hawk-ai/main.py)
 MAPPING_SESSION_DIR = Path(__file__).parent / "mapping" / "current_session"
 MAPPING_OUTPUT_DIR  = Path(__file__).parent / "mapping" / "outputs"
+# Running partial composite, kept out of outputs/ so it can never be mistaken
+# for a finished map by anyone browsing that folder.
+MAPPING_PREVIEW_PATH = Path(__file__).parent / "mapping" / "preview" / "stitch_progress.jpg"
 MAPPING_CSV_PATH    = MAPPING_SESSION_DIR / "metadata.csv"
 IDLE_MAPPING_TIMEOUT_SECONDS = 20
 IDLE_MAPPING_POLL_SECONDS = 1
@@ -167,25 +217,25 @@ def _count_csv_rows() -> int:
 def _save_image_for_mapping_local(image: Image.Image, metadata: dict) -> bool:
     """
     Save a PIL image + GPS telemetry to the mapping session folder and append
-    a row to metadata.csv. Silently returns False if GPS data is absent.
+    a row to metadata.csv. Returns False if no GPS could be found for the image.
 
-    Field mapping: metadata["telemetry"]["yaw"] -> Degrees_Clockwise_from_North
-    (same meaning as hawk-ai's image.meta.heading)
+    Field mapping: telemetry.planeYaw -> Degrees_Clockwise_from_North (same
+    meaning as hawk-ai's image.meta.heading). The flat "latitude"/"longitude"/
+    "yaw" keys this used to read do not exist in gs-backend's payload, so every
+    image was silently dropped and the session never held anything. See
+    work_client.telemetry_fields for the shape gs-backend actually sends.
     """
-    telemetry = (metadata or {}).get("telemetry")
-    if not telemetry:
-        return False
-    lat = telemetry.get("latitude")
-    lon = telemetry.get("longitude")
+    lat, lon, alt, yaw = telemetry_fields((metadata or {}).get("telemetry"))
     if lat is None or lon is None:
+        print_yellow(f"[mapping] Skipped image {(metadata or {}).get('id')}: no GPS in telemetry")
         return False
+    if alt is None:
+        alt = 0
     try:
         image_id = metadata["id"]
         img_filename = f"{image_id}.jpg"
         img_path = MAPPING_SESSION_DIR / "images" / img_filename
         image.save(str(img_path), format="JPEG")
-        alt = telemetry.get("altitude", 0)
-        yaw = telemetry.get("yaw", 0)
         with open(MAPPING_CSV_PATH, "a", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=[
                 "Image", "Latitude", "Longitude", "Altitude", "Degrees_Clockwise_from_North"
@@ -212,10 +262,22 @@ def _run_pipeline_local(mapper) -> None:
     """
     from mapping.main_gps_sift import GpsSiftPipeline
 
+    # Drop any preview left by the previous flight before announcing this run,
+    # so /api/mapping/preview can never serve a stale map as if it were the
+    # current one.
+    try:
+        MAPPING_PREVIEW_PATH.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print_yellow(f"[mapping] Could not clear old preview: {e}")
+
+    mapper.set_progress("starting")
     mapper.mapping_running = True
     n_images = _count_csv_rows()
 
     if n_images < 2:
+        mapper.set_progress("skipped")
         print_yellow(f"[mapping] Only {n_images} image(s) in session — skipping pipeline")
         _reset_session()
         mapper.mapping_running = False
@@ -229,11 +291,15 @@ def _run_pipeline_local(mapper) -> None:
         raw_path = pipeline.run(
             str(MAPPING_SESSION_DIR / "images"),
             str(MAPPING_CSV_PATH),
+            progress_cb=mapper.set_progress,
+            preview_path=str(MAPPING_PREVIEW_PATH),
         )
         Path(raw_path).rename(final_out)
         mapper.mapping_result = final_out
+        mapper.set_progress("done")
         print(f"[mapping] Done → {final_out}")
     except Exception as e:
+        mapper.set_progress("error", detail=str(e))
         print_red(f"[mapping] Pipeline error: {e}")
     finally:
         _reset_session()
@@ -261,13 +327,102 @@ class Mapper:
         self.cloud_mapping_result = None
         self._seen_cloud_results = set()
 
-    def trigger_pipeline(self):
-        """Trigger the hawk-ai GpsSiftPipeline in a background thread."""
+        # Live progress for the local stitch. Written from the pipeline thread
+        # via set_progress and read from HTTP handler threads, so it is guarded
+        # and always replaced wholesale rather than mutated field by field.
+        # Handed to the HTTP layer through this attribute rather than imported:
+        # core imports intsys_gs_api, so the handler cannot import back.
+        self.preview_path = MAPPING_PREVIEW_PATH
+        self._progress_lock = threading.Lock()
+        self._progress = {"phase": "idle", "done": None, "total": None,
+                          "detail": None, "started_ts": None, "updated_ts": None}
+        # Result of the most recent attempt to trigger the cloud's own stitch,
+        # surfaced next to the local progress so one panel covers both.
+        self.cloud_trigger_status = None
+
+    def trigger_pipeline(self, include_cloud: bool = True):
+        """Trigger the local GpsSiftPipeline, and by default the cloud's too.
+
+        The two sessions are independent, so a single operator action has to
+        start both or the cloud map silently never gets made. The cloud call is
+        fired first and on its own thread: it is best-effort, and an
+        unreachable cloud must not stop the local stitch from running.
+
+        A local run already in progress does not block the cloud trigger - the
+        cloud tracks its own run state and answers 409 itself if it is busy.
+        """
+        if include_cloud:
+            self.trigger_cloud_pipeline()
+
         if self.mapping_running:
-            print_yellow("[mapping] Pipeline already running — ignoring trigger")
+            print_yellow("[mapping] Local pipeline already running — ignoring local trigger")
             return
         threading.Thread(target=_run_pipeline_local, args=(self,), daemon=True).start()
         print("[mapping] Pipeline triggered in background thread")
+
+    def set_progress(self, phase: str, done=None, total=None, detail=None):
+        """Record pipeline progress. Called from the stitcher's own thread as a
+        progress_cb, and directly for the phases core.py owns.
+
+        `starting` stamps the run's start time; every other phase keeps it, so
+        the dashboard can show elapsed time across the whole run rather than
+        per phase.
+        """
+        now = time.time()
+        with self._progress_lock:
+            started = now if phase == "starting" else self._progress.get("started_ts")
+            self._progress = {
+                "phase": phase,
+                "done": done,
+                "total": total,
+                "detail": detail,
+                "started_ts": started,
+                "updated_ts": now,
+            }
+
+    def get_progress(self) -> dict:
+        """Snapshot of local stitch progress, plus whether a partial map exists.
+
+        `preview_available` is resolved at read time rather than tracked, so a
+        preview deleted underneath us is reported honestly.
+        """
+        with self._progress_lock:
+            snap = dict(self._progress)
+        snap["running"] = self.mapping_running
+        snap["last_result"] = self.mapping_result
+        snap["cloud_last_result"] = self.cloud_mapping_result
+        snap["cloud_trigger"] = self.cloud_trigger_status
+        snap["images_queued"] = _count_csv_rows()
+        try:
+            # self.preview_path, not the module constant: the HTTP preview route
+            # serves this same attribute, and two readers of "where the preview
+            # lives" that can disagree is exactly how the mapping session came
+            # to be silently empty in the first place.
+            snap["preview_available"] = self.preview_path.exists()
+            snap["preview_ts"] = (self.preview_path.stat().st_mtime
+                                  if snap["preview_available"] else None)
+        except Exception:
+            snap["preview_available"] = False
+            snap["preview_ts"] = None
+        return snap
+
+    def trigger_cloud_pipeline(self):
+        """Ask the cloud to stitch its own session.
+
+        The cloud keeps a completely separate mapping session fed by
+        POST /api/images, so its run has to be started separately - triggering
+        the local pipeline does nothing to it. Runs on its own thread because
+        the HTTP call can block for the full request timeout and must not hold
+        up the local trigger it is fired alongside.
+        """
+        def _go():
+            resp = self.work_client.trigger_cloud_mapping()
+            self.cloud_trigger_status = resp
+            if resp.get("ok"):
+                print_green(f"[mapping] Cloud stitch triggered ({resp.get('detail')})")
+            else:
+                print_yellow(f"[mapping] Cloud stitch not triggered: {resp.get('detail')}")
+        threading.Thread(target=_go, daemon=True, name="cloud-map-trigger").start()
 
     def mark_image_received(self):
         """Record timestamp of the latest received image."""
@@ -337,7 +492,9 @@ class Mapper:
             f"[mapping] Idle for {timeout_seconds}s with {n_images} images; auto-triggering pipeline"
         )
         self.last_auto_trigger_ts = time.time()
-        self.trigger_pipeline()
+        # Local only: the idle heuristic fires repeatedly and unattended, and
+        # should not be POSTing at the cloud on its own.
+        self.trigger_pipeline(include_cloud=False)
 
 class VisionClient:
     def __init__(self, work_client : WorkClient, mapper : Mapper, result_store: ResultStore, autopilot_host: str = None, result_interval_seconds: float = 10.0):
@@ -352,9 +509,11 @@ class VisionClient:
         self.autopilot_host = autopilot_host
         self.autopilot_url = None
         if autopilot_host:
+            # Project-Emu's mavproxy_cuairapi exposes POST /targets_set, not /target
+            # (mavproxy_cuairapi/views/targets.py) — no /target route exists anywhere.
             self.autopilot_url = f"http://{autopilot_host}/targets_set"
         # incremental id for autopilot messages
-        self._autopilot_id = 0
+        self._autopilot_id = 1
 
         self.result_interval_seconds = max(1.0, float(result_interval_seconds))
         self._send_lock = threading.Lock()
@@ -400,8 +559,13 @@ class VisionClient:
 
             # loop repeats after interval
 
-    def _build_candidate_from_entry(self, assignment: dict, roi: ROI, classification: Classification, meta_filename: str = None, base64_override: str = None) -> CandidateImage:
-        """Construct a CandidateImage (with Base64Image.source.meta) suitable for geotag_candidate()."""
+    def _build_candidate_from_entry(self, assignment: dict, roi: ROI, classification: Classification, meta_filename: str = None, base64_override: str = None):
+        """Build a CandidateImage suitable for geotag_candidate().
+
+        Returns (candidate, alt_substituted), where alt_substituted is True when the
+        assignment's telemetry altitude was unusable and _resolve_agl() supplied a
+        stand-in so an on-ground manual send can still be projected.
+        """
         # Try to get base64 full image from meta file
         b64 = None
         try:
@@ -441,6 +605,7 @@ class VisionClient:
 
         # Build ImageMeta from assignment telemetry (best-effort)
         meta = None
+        alt_substituted = False
         try:
             lat = None; lon = None; alt = None; heading = 0.0
             if assignment and isinstance(assignment, dict):
@@ -452,9 +617,11 @@ class VisionClient:
                 alt = tel.get('altitude') or gps.get('altitude') or tel.get('alt')
                 heading = tel.get('yaw') or tel.get('planeYaw') or 0.0
             if lat is not None and lon is not None:
-                meta = ImageMeta(location=GeoLocation(lat=float(lat), lon=float(lon), alt=float(alt or 0.0)), heading=float(heading))
+                agl, alt_substituted = _resolve_agl(alt)
+                meta = ImageMeta(location=GeoLocation(lat=float(lat), lon=float(lon), alt=agl), heading=float(heading))
         except Exception:
             meta = None
+            alt_substituted = False
 
         base_src = Base64Image(id=assignment.get('id') if isinstance(assignment, dict) else 0, base64_image=b64 or '', meta=meta, assignment=assignment)
         bbox = []
@@ -469,7 +636,7 @@ class VisionClient:
         except Exception:
             score = 0.0
         cand = CandidateImage(bbox=bbox, score=score, source=base_src, label=LabelTypes.UNKNOWN)
-        return cand
+        return cand, alt_substituted
 
     def send_entry_to_autopilot(self, entry, target_type_str: str) -> dict:
         """Build a candidate from `entry`, project it, and POST it to the autopilot endpoint.
@@ -495,11 +662,19 @@ class VisionClient:
             meta_fn = entry[5] if len(entry) > 5 else None
 
             cand = None
+            alt_substituted = False
             try:
-                cand = self._build_candidate_from_entry(assignment, roi, classification, meta_filename=meta_fn)
+                cand, alt_substituted = self._build_candidate_from_entry(assignment, roi, classification, meta_filename=meta_fn)
             except Exception as e:
                 print_red(f"[autopilot] Failed to build candidate for projection: {e}")
                 cand = None
+
+            if alt_substituted:
+                print_yellow(
+                    f"[autopilot] Telemetry AGL was <= 0 (aircraft on the ground?); "
+                    f"projecting with a {_fallback_agl_m():.1f} m fallback - the "
+                    f"coordinate below is for testing, not a real target fix"
+                )
 
             lat = None; lon = None
             if cand is not None:
@@ -516,11 +691,19 @@ class VisionClient:
                 print_red(f"[autopilot] {msg}")
                 return {"status": "error", "message": msg}
 
+            # Shape required by Project-Emu's pathplanning.update_targets(), which
+            # reads target['geotag']['gpsLocation']['latitude'/'longitude'] — a flat
+            # {lat, lng, ...} body raises a KeyError there (caught, returns 500).
             payload = {
-                "lat": float(lat),
-                "lng": float(lon),
-                "target_type": target_type_str,
                 "id": int(self._autopilot_id),
+                "geotag": {
+                    "id": int(self._autopilot_id),
+                    "gpsLocation": {
+                        "latitude": float(lat),
+                        "longitude": float(lon),
+                    },    
+                }, 
+                "target_type": target_type_str.upper(),
             }
             print("PAYLOAD:", payload)
             try:
@@ -534,7 +717,8 @@ class VisionClient:
             if resp is not None and 200 <= resp.status_code < 300:
                 print(f"[autopilot] Sent {target_type_str} -> {self.autopilot_url} (id={self._autopilot_id}, status={resp.status_code})")
                 self._autopilot_id += 1
-                return {"status": "success", "message": f"Sent {target_type_str} to autopilot (lat={lat:.6f}, lon={lon:.6f})"}
+                note = " [TEST ALT]" if alt_substituted else ""
+                return {"status": "success", "message": f"Sent {target_type_str} to autopilot (lat={lat:.6f}, lon={lon:.6f}){note}"}
             else:
                 status = resp.status_code if resp is not None else "no response"
                 msg = f"Autopilot rejected payload (status={status})"
@@ -1342,12 +1526,12 @@ def main(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the Intelligent Systems Client")
     parser.add_argument('--local', action='store_true', help="Use local IP address")
-    parser.add_argument('--gsip', type=str, default="127.0.0.1:9000", help="Specify ground station custom IP address") # 192.168.1.2:9000"; 10.48.199.45:9000
-    parser.add_argument('--csip', type=str, default="34.106.149.232:8000", help="Specify cloud server custom IP address")
+    parser.add_argument('--gsip', type=str, default="192.168.1.2:9000", help="Specify ground station custom IP address") # 10.48.199.45:9000
+    parser.add_argument('--csip', type=str, default="136.66.33.44:8000", help="Specify cloud server custom IP address")
     parser.add_argument('--server-port', type=int, default=9080, help="Port for the API/command HTTP server (dashboard API, SSE, exports, mapping/command endpoints)")
     parser.add_argument('--frontend-port', type=int, default=9081, help="Port for the frontend dashboard HTTP server")
     parser.add_argument('--interval-seconds', type=float, default=10.0, help="Run send_result() every F seconds")
-    parser.add_argument('--aip', type=str, default="192.168.1.4:8001", help="Autopilot host/IP to POST target payloads to")
+    parser.add_argument('--aip', type=str, default="192.168.1.3:8001", help="Autopilot host/IP to POST target payloads to")
     parser.add_argument('--map-idle-timeout', type=float, default=IDLE_MAPPING_TIMEOUT_SECONDS,
                         help="Seconds of ingest idle time before mapping auto-triggers (0 to disable)")
     parser.add_argument('--mapping-only', action='store_true',

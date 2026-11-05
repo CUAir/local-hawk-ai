@@ -26,7 +26,9 @@ class BertModelWarper(nn.Module):
 
         self.get_extended_attention_mask = bert_model.get_extended_attention_mask
         self.invert_attention_mask = bert_model.invert_attention_mask
-        self.get_head_mask = bert_model.get_head_mask
+        # transformers>=5 removed BertModel.get_head_mask; forward() below only
+        # ever calls it with head_mask=None (no caller in this repo passes a real
+        # mask), so it's inlined at the one call site instead of bound here.
 
     def forward(
         self,
@@ -106,8 +108,12 @@ class BertModelWarper(nn.Module):
 
         # We can provide a self-attention mask of dimensions [batch_size, from_seq_length, to_seq_length]
         # ourselves in which case we just need to make it broadcastable to all heads.
+        # transformers>=5 dropped the `device` parameter from
+        # get_extended_attention_mask, so its 3rd positional is now `dtype` -
+        # passing device there made it call .to(dtype=torch.device(...)). The
+        # mask is already built on `device` above, so just omit it.
         extended_attention_mask: torch.Tensor = self.get_extended_attention_mask(
-            attention_mask, input_shape, device
+            attention_mask, input_shape
         )
 
         # If a 2D or 3D attention mask is provided for the cross-attention
@@ -128,7 +134,9 @@ class BertModelWarper(nn.Module):
         # attention_probs has shape bsz x n_heads x N x N
         # input head_mask has shape [num_heads] or [num_hidden_layers x num_heads]
         # and head_mask is converted to shape [num_hidden_layers x batch x num_heads x seq_length x seq_length]
-        head_mask = self.get_head_mask(head_mask, self.config.num_hidden_layers)
+        # head_mask is always None here (see __init__ comment); this matches
+        # transformers<5's get_head_mask(None, n) return value exactly.
+        head_mask = [None] * self.config.num_hidden_layers
 
         embedding_output = self.embeddings(
             input_ids=input_ids,

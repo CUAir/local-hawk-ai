@@ -10,6 +10,49 @@ from utils.helper import print_green, print_yellow, print_red
 
 # Keep WorkClient logs plain to avoid excessive terminal coloring.
 
+def telemetry_fields(telemetry: dict) -> tuple:
+    """Extract (lat, lon, alt, heading) from a gs-backend telemetry block.
+
+    gs-backend nests GPS under "gps" and names the heading "planeYaw". Readers
+    that assumed flat "latitude"/"longitude"/"yaw" keys silently got None for
+    every image, which emptied every mapping session without logging anything.
+    This is the single definition of where those values live, imported by
+    core.py rather than re-derived there, so the two readers cannot drift apart
+    again.
+
+    Returns (None, None, None, None) when lat/lon are absent.
+    """
+    telemetry = telemetry or {}
+    gps = telemetry.get("gps") or {}
+    lat = gps.get("latitude")
+    lon = gps.get("longitude")
+    if lat is None or lon is None:
+        return None, None, None, None
+    heading = telemetry.get("planeYaw")
+    if heading is None:
+        heading = telemetry.get("yaw")
+    return lat, lon, telemetry.get("altitude"), (heading if heading is not None else 0.0)
+
+
+def image_meta_from_assignment(assignment: dict) -> typing.Optional[dict]:
+    """Build hawk-ai's `meta` block from the raw assignment blob.
+
+    Derived from `assignment` rather than threaded through from the caller
+    because send_image() already receives it, and it carries the same telemetry
+    under image.telemetry. Returns None when the assignment has no GPS, which is
+    the only case the cloud is entitled to skip for mapping.
+    """
+    img = (assignment or {}).get("image") or {}
+    lat, lon, alt, heading = telemetry_fields(img.get("telemetry"))
+    if lat is None or lon is None:
+        return None
+    return {
+        "location": {"lat": float(lat), "lon": float(lon), "alt": float(alt or 0.0)},
+        "heading": float(heading),
+        "has_real_geo": True,
+    }
+
+
 class WorkClient(object):
 
     def __init__(self, gs_socket: str, cs_socket : str):
@@ -25,6 +68,7 @@ class WorkClient(object):
         self.upload_img_endp = "api/images"
         self.tent_img_endp = "api/images/tent"
         self.mannequin_img_endp = "api/images/mannequin"
+        self.mapping_trigger_endp = "api/mapping/trigger"
         self.mapping_status_endp = "api/mapping/status"
         self.mapping_result_endp = "api/mapping/result"
 
@@ -247,7 +291,14 @@ class WorkClient(object):
         img.save(buffer, format=img_format)
         img_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
-        payload = {"base64_image": img_base64, "id": assignment["id"], "meta": None, "assignment": assignment}
+        # `meta` carries the GPS hawk-ai's mapping session needs. It was hardcoded
+        # to None here, so the cloud's _save_image_for_mapping bailed on every
+        # image and its mapping session stayed empty for an entire flight, while
+        # every upload still returned 200.
+        meta = image_meta_from_assignment(assignment)
+        if meta is None:
+            print_red(f"[work_client] Uploading image {assignment['id']} with no GPS meta - cloud mapping will skip it")
+        payload = {"base64_image": img_base64, "id": assignment["id"], "meta": meta, "assignment": assignment}
         
         logger.info("Sending image to cloud — id=%s url=%s", assignment["id"], self.cs_url + self.upload_img_endp)
         # Send request to cloud server
@@ -285,6 +336,66 @@ class WorkClient(object):
             print_red(f"[work_client] Cloud clear failed (status={response.status_code})")
 
         return response
+
+    def clear_gs(self) -> requests.Response:
+        """POST /util/clear_mdlc on the ground server — truncates the image/target/
+        telemetry/assignment tables and wipes its images/ directory on disk. Unlike
+        clear_cloud(), gs-backend's endpoint has no auth header requirement."""
+        url = self.gs_url + "util/clear_mdlc"
+        logger.info("Clearing ground server state — url=%s", url)
+        try:
+            response = self._do_request_with_retries(
+                'post', url, timeout=self.http_timeout_seconds,
+            )
+        except Exception as e:
+            print_red(f"[work_client] Failed to clear ground server after retries: {e}")
+            raise
+
+        if 200 <= response.status_code < 300:
+            print(f"[work_client] Ground server cleared (status={response.status_code})")
+        else:
+            print_red(f"[work_client] Ground server clear failed (status={response.status_code})")
+
+        return response
+
+    def trigger_cloud_mapping(self) -> dict:
+        """POST /api/mapping/trigger on the cloud server.
+
+        Returns {"ok": bool, "detail": str} and never raises - the caller fires
+        this alongside the local stitch and must not be taken down by an
+        unreachable cloud.
+
+        Deliberately zero-retry despite being a POST: the cloud wipes its
+        mapping session at the end of every run, so a retried trigger whose
+        first response was merely lost could start a second run against an
+        already-emptied session and destroy the map the first one produced.
+
+        A 409 means the cloud is already stitching, which for an operator
+        pressing the button twice is success, not failure.
+        """
+        url = self.cs_url + self.mapping_trigger_endp
+        logger.info("Triggering cloud mapping — url=%s", url)
+        try:
+            response = requests.post(url, timeout=self.http_timeout_seconds)
+        except Exception as e:
+            logger.warning("Cloud mapping trigger unreachable — url=%s err=%s", url, e)
+            return {"ok": False, "detail": f"cloud unreachable: {e}"}
+
+        if response.status_code == 409:
+            return {"ok": True, "detail": "cloud stitch already running"}
+        if not (200 <= response.status_code < 300):
+            return {"ok": False, "detail": f"cloud returned {response.status_code}"}
+        try:
+            body = response.json()
+        except Exception:
+            return {"ok": True, "detail": "triggered"}
+        queued = body.get("images_queued")
+        if queued is not None and queued < 2:
+            # The cloud skips the run AND resets its session in this case, so
+            # reporting plain success would be misleading.
+            return {"ok": False,
+                    "detail": f"cloud had only {queued} image(s) - run skipped, session reset"}
+        return {"ok": True, "detail": f"triggered, {queued} image(s) queued"}
 
     def get_cloud_mapping_status(self) -> typing.Optional[dict]:
         """GET /api/mapping/status on the cloud server.
