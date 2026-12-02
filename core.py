@@ -1578,6 +1578,9 @@ if __name__ == "__main__":
     parser.add_argument('--attitude-damping', type=float, default=None,
                         help="Optional pitch/roll damping factor in [0, 1] when --gimbal=fixed "
                              "(sets GIMBAL_ATTITUDE_DAMPING)")
+    parser.add_argument('--gps-weight', type=float, default=None,
+                        help="Optional soft GPS anchor weight for mapping global pose refinement "
+                             "(sets STITCHER_GPS_WEIGHT; default 1.5)")
 
     args = parser.parse_args()
 
@@ -1587,6 +1590,8 @@ if __name__ == "__main__":
         os.environ['GIMBAL_MODE'] = args.gimbal
     if args.attitude_damping is not None:
         os.environ['GIMBAL_ATTITUDE_DAMPING'] = str(args.attitude_damping)
+    if args.gps_weight is not None:
+        os.environ['STITCHER_GPS_WEIGHT'] = str(args.gps_weight)
 
     if args.local:
         gs_ip_address = "127.0.0.1:9000"

@@ -179,6 +179,68 @@ class TestGeotaggingAndMappingFixes(unittest.TestCase):
         diff = float(np.mean(np.abs(canvas[20:-20, 20:-20].astype(np.float32) - base[20:-20, 20:-20].astype(np.float32))))
         self.assertLess(diff, 12.0)
 
+    def test_scale_consistent_pose_refinement_suppresses_scale_creep(self):
+        # 10-image chain where each hop has a +2.5% scale creep (~1.25x by end if unconstrained)
+        n = 10
+        img = np.zeros((200, 200, 3), dtype=np.uint8)
+        images = [img] * n
+        ppm = 10.0
+        ref_lat, ref_lon = 42.6533, -76.7975
+        R = 6378137.0
+        coords = [(ref_lat - math.degrees((i * 10.0) / R), ref_lon) for i in range(n)]
+
+        placed_indices = list(range(n))
+        placed_info = {0: {"H": np.eye(3, dtype=np.float64)}}
+        links = []
+        s_step = 1.025
+        for i in range(1, n):
+            dx, dy = stitcher._get_gps_pixel_delta(coords[i - 1], coords[i], ref_lat, ppm)
+            H_rel = np.array([[s_step, 0.0, dx], [0.0, s_step, dy], [0.0, 0.0, 1.0]], dtype=np.float64)
+            placed_info[i] = {"H": placed_info[i - 1]["H"].dot(H_rel)}
+            links.append((i, i - 1, H_rel, 120))
+
+        before_scales = [math.hypot(placed_info[i]["H"][0, 0], placed_info[i]["H"][1, 0]) for i in range(n)]
+        stitcher._refine_poses_global(images, placed_indices, placed_info, links, coords, ref_lat, ppm, gps_weight=1.5)
+        after_scales = [math.hypot(placed_info[i]["H"][0, 0], placed_info[i]["H"][1, 0]) for i in range(n)]
+
+        spread_before = max(before_scales) / min(before_scales)
+        spread_after = max(after_scales) / min(after_scales)
+        self.assertGreater(spread_before, 1.20)
+        self.assertLess(spread_after, spread_before * 0.90)
+
+    def test_two_stream_preprocess_and_render_images_output_natural_rgb(self):
+        # Verify _preprocess_one returns aligned CLAHE match_img and untouched natural render_img,
+        # and stitch_geolocated_images blends from render_images rather than CLAHE match_images.
+        rng = np.random.default_rng(7)
+        base_nat = np.full((300, 420, 3), (40, 110, 60), dtype=np.uint8)
+        # Add subtle texture so SIFT/matching works cleanly
+        noise = rng.integers(-15, 16, size=(300, 420, 3), dtype=np.int16)
+        base_nat = np.clip(base_nat.astype(np.int16) + noise, 20, 235).astype(np.uint8)
+
+        with tempfile.TemporaryDirectory() as td:
+            p0 = Path(td) / "img0.jpg"
+            cv2.imwrite(str(p0), base_nat[:, :260])
+            name, match_im, render_im, coord, ppm_v, err = mgs._preprocess_one(
+                ("img0.jpg", str(p0), 42.6533, -76.7975, 100.0, 0.0, 0.0, 0.0, 46.0, "nadir", 1.0)
+            )
+            self.assertIsNone(err)
+            self.assertEqual(match_im.shape, render_im.shape)
+            # CLAHE darkens/shifts L channel (x0.75) vs natural RGB
+            self.assertGreater(float(np.mean(np.abs(match_im.astype(np.float32) - render_im.astype(np.float32)))), 5.0)
+
+        # Single-tile two-stream check through stitch_geolocated_images:
+        # Match stream is bright gray (200), render stream is natural green (40, 140, 50)
+        match_tile = np.full((180, 180, 3), 200, dtype=np.uint8)
+        render_tile = np.full((180, 180, 3), (40, 140, 50), dtype=np.uint8)
+        canvas, placed, _ = stitcher.stitch_geolocated_images(
+            [match_tile], [(42.6533, -76.7975)], ppm=20.0, render_images=[render_tile]
+        )
+        self.assertEqual(placed, [0])
+        center_bgr = canvas[90, 90]
+        # Output center must reflect natural green render_tile, NOT gray match_tile!
+        self.assertGreater(int(center_bgr[1]) - int(center_bgr[0]), 60)
+        self.assertLess(abs(int(center_bgr[1]) - 140), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

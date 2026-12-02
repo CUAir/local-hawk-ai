@@ -102,6 +102,21 @@ def _resolve_attitude_damping(damping: Optional[float] = None) -> float:
     return 1.0
 
 
+def _resolve_gps_weight(gps_weight: Optional[float] = None) -> Optional[float]:
+    """Resolve optional GPS refinement weight: explicit arg > env STITCHER_GPS_WEIGHT > stitcher default."""
+    if gps_weight is not None and np.isfinite(gps_weight) and float(gps_weight) >= 0.0:
+        return float(gps_weight)
+    raw = os.environ.get("STITCHER_GPS_WEIGHT")
+    if raw:
+        try:
+            val = float(raw)
+            if np.isfinite(val) and val >= 0.0:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
 def _project_center_with_attitude(
     lat: float,
     lon: float,
@@ -290,38 +305,44 @@ def _normalize_image(image: np.ndarray) -> np.ndarray:
 
 def _preprocess_one(
     args: Tuple[str, str, float, float, float, float, float, float, float, str, float]
-) -> Tuple[str, Optional[np.ndarray], Optional[Tuple[float, float]], Optional[float], Optional[str]]:
-    """Load + preprocess a single image; worker-safe for process/thread pools."""
+) -> Tuple[str, Optional[np.ndarray], Optional[np.ndarray], Optional[Tuple[float, float]], Optional[float], Optional[str]]:
+    """Load + preprocess a single image into two aligned streams:
+    - match_img: CLAHE-enhanced for high-recall SIFT matching across smooth fields
+    - render_img: untouched natural RGB for seamless photorealistic blending
+    Worker-safe for process/thread pools.
+    """
     name, image_path, lat, lon, alt, heading, pitch, roll, hfov_deg, gimbal_mode, damping = args
-    img = cv2.imread(image_path)
-    if img is None:
-        return name, None, None, None, "read_failed"
+    raw = cv2.imread(image_path)
+    if raw is None:
+        return name, None, None, None, None, "read_failed"
     try:
-        img = _normalize_image(img)
-        img = _resize_image(img, alt)
-        # Measure PPM from pre-rotation horizontal width so diagonal headings
-        # don't inflate PPM via padded black rotation corners.
-        pre_rot_width = img.shape[1]
-        ppm_val = _estimate_ppm(img, alt, hfov_deg=hfov_deg, pre_rot_width=pre_rot_width)
-        img = _rotate_image(img, heading)
+        # Resize once on natural RGB, measure pre-rotation PPM, then create CLAHE copy
+        render_img = _resize_image(raw, alt)
+        pre_rot_width = render_img.shape[1]
+        ppm_val = _estimate_ppm(render_img, alt, hfov_deg=hfov_deg, pre_rot_width=pre_rot_width)
+        match_img = _normalize_image(render_img)
+        render_img = _rotate_image(render_img, heading)
+        match_img = _rotate_image(match_img, heading)
         if gimbal_mode == "fixed":
             lat, lon = _project_center_with_attitude(
                 lat, lon, alt, heading, pitch, roll, damping=damping
             )
-        return name, img, (lat, lon), ppm_val, None
+        return name, match_img, render_img, (lat, lon), ppm_val, None
     except Exception as exc:
-        return name, None, None, None, f"preprocess_failed: {exc}"
+        return name, None, None, None, None, f"preprocess_failed: {exc}"
 
 
 class GpsSiftPipeline:
     """
-    GPS-guided SIFT stitching pipeline with Laplacian pyramid blending.
+    GPS-guided SIFT stitching pipeline with two-stream natural RGB rendering,
+    per-channel exposure compensation, DP optimal seams, and 6-level Laplacian blending.
 
     Stages:
     1. Load images and CSV metadata (auto-extract from DJI XMP if CSV absent)
-    2. Pre-process: normalize (CLAHE) -> resize (altitude) -> rotate (north-up)
-    3. Stitch: GPS-guided SIFT matching + global pose-graph refinement +
-               Voronoi seams + Laplacian pyramid blend
+    2. Pre-process into two aligned streams: natural RGB (for rendering) +
+       CLAHE-enhanced (for matching), resized by altitude and rotated north-up
+    3. Stitch: GPS-guided SIFT matching + two-pass scale-consistent pose-graph
+       refinement + per-channel RGB gain + DP optimal seams + 6-level blend
     4. Save timestamped output
     """
 
@@ -337,6 +358,7 @@ class GpsSiftPipeline:
         hfov_deg: Optional[float] = None,
         gimbal_mode: Optional[str] = None,
         attitude_damping: Optional[float] = None,
+        gps_weight: Optional[float] = None,
     ):
         self.output_dir = Path(output_dir) if output_dir else None
         self.test_type = test_type
@@ -345,6 +367,7 @@ class GpsSiftPipeline:
         self.hfov_deg = hfov_deg
         self.gimbal_mode = gimbal_mode
         self.attitude_damping = attitude_damping
+        self.gps_weight = gps_weight
         self.logger = logging.getLogger(self.__class__.__name__)
 
     def run(self, image_folder: str, csv_path: Optional[str] = None,
@@ -431,18 +454,21 @@ class GpsSiftPipeline:
         # --- Load and pre-process images ---
         # Keep with_stitch_main ordering behavior: iterate files discovered from
         # the image folder and keep only those present in metadata.
-        images: List[np.ndarray] = []
+        match_images: List[np.ndarray] = []
+        render_images: List[np.ndarray] = []
         coordinates: List[Tuple[float, float]] = []
         skipped = 0
 
         eff_hfov = _resolve_hfov_deg(self.hfov_deg)
         eff_gimbal = _resolve_gimbal_mode(self.gimbal_mode)
         eff_damping = _resolve_attitude_damping(self.attitude_damping)
+        eff_gps_weight = _resolve_gps_weight(self.gps_weight)
         self.logger.info(
-            "Pipeline config: hfov=%.1f deg, gimbal=%s (damping=%.2f)",
+            "Pipeline config: hfov=%.1f deg, gimbal=%s (damping=%.2f), gps_weight=%s",
             eff_hfov,
             eff_gimbal,
             eff_damping,
+            f"{eff_gps_weight:.2f}" if eff_gps_weight is not None else "default",
         )
 
         # Preserve CSV order so image 0, GPS reference, and placement sequence
@@ -497,27 +523,28 @@ class GpsSiftPipeline:
         loaded = 0
         _report("loading", 0, len(preprocess_jobs))
         with executor_cls(max_workers=workers) as executor:
-            for name, img, coord, ppm_sample, error in executor.map(_preprocess_one, preprocess_jobs):
+            for name, match_img, render_img, coord, ppm_sample, error in executor.map(_preprocess_one, preprocess_jobs):
                 loaded += 1
                 _report("loading", loaded, len(preprocess_jobs))
-                if img is None or coord is None:
+                if match_img is None or render_img is None or coord is None:
                     skipped += 1
                     if error == "read_failed":
                         self.logger.warning("Failed to load %s — skipping", name)
                     else:
                         self.logger.warning("Failed to preprocess %s — skipping (%s)", name, error)
                     continue
-                images.append(img)
+                match_images.append(match_img)
+                render_images.append(render_img)
                 coordinates.append(coord)
                 if ppm_sample is not None and np.isfinite(ppm_sample) and ppm_sample > 0:
                     ppm_samples.append(float(ppm_sample))
 
-        if not images:
+        if not match_images:
             raise ValueError("No valid images found with matching metadata")
 
         self.logger.info(
             "Loaded %d images (skipped %d) in %.1fs",
-            len(images),
+            len(match_images),
             skipped,
             time.time() - t0,
         )
@@ -527,8 +554,10 @@ class GpsSiftPipeline:
         ppm = float(np.median(ppm_samples)) if ppm_samples else 30.0
         self.logger.info("Using estimated PPM=%.2f from %d image(s)", ppm, len(ppm_samples))
         canvas, placed_indices, _ = stitch_geolocated_images(
-            images, coordinates, ppm=ppm,
+            match_images, coordinates, ppm=ppm,
             preview_path=preview_path, progress_cb=progress_cb,
+            render_images=render_images,
+            gps_weight=eff_gps_weight,
         )
         elapsed_stitch = time.time() - t_stitch
 
@@ -538,7 +567,7 @@ class GpsSiftPipeline:
         self.logger.info(
             "Stitched %d/%d images in %.1fs",
             len(placed_indices),
-            len(images),
+            len(match_images),
             elapsed_stitch,
         )
 
@@ -617,6 +646,13 @@ def main() -> None:
         help="Pitch/roll damping factor in [0, 1] when --gimbal=fixed.",
     )
     parser.add_argument(
+        "--gps-weight",
+        type=float,
+        default=None,
+        help="Soft GPS anchor weight in global pose refinement (overrides STITCHER_GPS_WEIGHT; "
+             "default 1.5 balances Here4 and Matrice; try 2.5-3.0 for ultra-straight RTK/Here4 runs).",
+    )
+    parser.add_argument(
         "--allow-missing-telemetry",
         dest="require_telemetry",
         action="store_false",
@@ -641,6 +677,7 @@ def main() -> None:
         hfov_deg=args.hfov,
         gimbal_mode=args.gimbal,
         attitude_damping=args.attitude_damping,
+        gps_weight=args.gps_weight,
     )
     out_path = pipeline.run(args.image_folder, args.csv)
     print(f"Output: {out_path}")

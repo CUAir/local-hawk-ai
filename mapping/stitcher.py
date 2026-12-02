@@ -5,7 +5,7 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import List, Tuple, Dict
+from typing import List, Optional, Tuple, Dict
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -52,20 +52,24 @@ MIN_PLACEMENT_INLIERS = 25        # Minimum RANSAC inliers for passes 2+ (lenien
 MIN_PLACEMENT_INLIERS_PASS1 = 50  # Stricter floor for pass 1 (sparse anchor graph = higher bad-seed risk)
 LOOP_CLOSURE_MIN_INLIERS = 60     # Minimum RANSAC inliers for cross-leg loop-closure links
 LOOP_CLOSURE_MAX_NEIGHBORS = 3    # Max unlinked spatial neighbors checked per image
-GPS_REFINE_WEIGHT = float(os.environ.get("STITCHER_GPS_WEIGHT", "0.6"))  # Soft GPS anchor weight in global solve
-ROT_PRIOR_WEIGHT_FRAC = 0.25      # Soft unit-scale / north-up prior weight fraction of image size
+GPS_REFINE_WEIGHT = float(os.environ.get("STITCHER_GPS_WEIGHT", "1.5"))  # Soft GPS anchor weight in global solve
+ROT_PRIOR_WEIGHT_FRAC = 0.25      # Initial pass unit-scale / north-up prior weight fraction of image size
+SCALE_LOCK_WEIGHT_FRAC = 1.2      # Pass-2 gentle scale-consistency prior keeping each image's solved rotation
 
 PREVIEW_EVERY = 25
 REFINE_MAX_ITERS = 40
 REFINE_STEP = 0.3         # Larger step works now that initial poses are similarity transforms
 REFINE_EARLY_STOP = 1e-5
-LAPLACIAN_LEVELS = 5
+LAPLACIAN_LEVELS = 6
 BLEND_MEM_BUDGET = 2.0 * 1024 ** 3   # 2 GB cap for float32 Laplacian accumulator
 NUM_WORKERS = max(1, int(os.environ.get("STITCHER_WORKERS", str(min(8, os.cpu_count() or 4)))))  # Parallel workers
-GAIN_COMPENSATION = True  # Normalize per-image brightness before blending
-GAIN_CLIP = (0.7, 1.4)    # Clamp gain to avoid over-correction on outlier exposures
-GAIN_SCALE = 0.25         # Downsample factor for gain compensator feed
-VORONOI_FEATHER_SIGMA = 5  # 0 = hard Voronoi (binary weights); >0 = Gaussian feather radius in output pixels
+GAIN_COMPENSATION = True  # Normalize per-channel RGB brightness across overlaps before blending
+GAIN_CLIP = (0.72, 1.38)  # Clamp per-channel gain to avoid over-correction on outlier exposures
+GAIN_SCALE = 0.25         # Downsample factor for fallback gain compensator feed
+SEAM_SCALE = 0.30         # Max downsample factor for gain compensation + DP optimal seam finding
+SEAM_MAX_DIM = 1500       # Cap seam-finder canvas dimension for fast, crisp DP seams
+SEAM_FEATHER_SIGMA = 8.0  # Gaussian feather radius (output px) around optimal seams
+VORONOI_FEATHER_SIGMA = 5  # Legacy Voronoi fallback feather radius in output pixels
 ENABLE_BRIDGE_MATCHING = True
 HARSH_BREAK_MAX_PASSES = 5
 HARSH_BREAK_MIN_BOUNDARY_PX = 50
@@ -219,13 +223,18 @@ def _refine_poses_global(
     coordinates: List[Tuple[float, float]],
     ref_lat: float,
     PPM: float,
+    gps_weight: Optional[float] = None,
 ) -> float:
     """
-    Globally solve 4-DOF similarity transforms H_k = [[a, -b, tx], [b, a, ty], [0, 0, 1]]
-    using weighted linear least squares over:
-      1. All pairwise SIFT/AKAZE placement & loop-closure links (4 points per link)
-      2. Soft GPS center anchors (prevents multi-leg hinge drift over repetitive terrain)
-      3. Weak north-up / unit-scale prior (prevents scale collapse)
+    Two-pass global 4-DOF similarity pose-graph solver:
+      H_k = [[a_k, -b_k, tx_k], [b_k, a_k, ty_k], [0, 0, 1]]
+
+    Pass 1: Solve jointly over all pairwise SIFT/AKAZE links, soft GPS center
+            anchors, and a weak unit-scale/north-up prior.
+    Pass 2: Keep each frame's SIFT-solved rotation theta_k while gently pulling
+            scales toward the global median scale s_med (prevents rectangular
+            fields from pinching in the center or flaring at the ends without
+            fighting local SIFT seam alignment).
 
     Returns mean absolute change across updated H matrices.
     """
@@ -242,81 +251,101 @@ def _refine_poses_global(
     if not valid_links:
         return 0.0
 
+    eff_gps_weight = float(gps_weight) if (gps_weight is not None and np.isfinite(gps_weight) and gps_weight >= 0.0) else float(GPS_REFINE_WEIGHT)
     n = len(active)
     n_vars = 4 * n  # per image: [a_k, b_k, tx_k, ty_k]
-    n_rows = len(valid_links) * 8 + n * 4
-    A = np.zeros((n_rows, n_vars), dtype=np.float64)
-    rhs = np.zeros(n_rows, dtype=np.float64)
-    row = 0
-
-    # 1. Pairwise SIFT similarity constraints: H_i @ p == H_j @ (H_ij @ p)
-    for i, j, H_ij, inliers in valid_links:
-        ki, kj = idx_to_k[i], idx_to_k[j]
-        h_i, w_i = images[i].shape[:2]
-        pts = np.float32([
-            [0.25 * w_i, 0.25 * h_i],
-            [0.75 * w_i, 0.25 * h_i],
-            [0.75 * w_i, 0.75 * h_i],
-            [0.25 * w_i, 0.75 * h_i],
-        ]).reshape(-1, 1, 2)
-        qts = cv2.perspectiveTransform(pts, H_ij).reshape(-1, 2)
-        pts2 = pts.reshape(-1, 2)
-        w_sift = math.sqrt(max(float(inliers), 10.0)) * 0.5
-
-        for (x, y), (u, v) in zip(pts2, qts):
-            # X equation: a_i*x - b_i*y + tx_i - a_j*u + b_j*v - tx_j = 0
-            A[row, 4 * ki + 0] = w_sift * x
-            A[row, 4 * ki + 1] = -w_sift * y
-            A[row, 4 * ki + 2] = w_sift
-            A[row, 4 * kj + 0] = -w_sift * u
-            A[row, 4 * kj + 1] = w_sift * v
-            A[row, 4 * kj + 2] = -w_sift
-            row += 1
-            # Y equation: b_i*x + a_i*y + ty_i - b_j*u - a_j*v - ty_j = 0
-            A[row, 4 * ki + 0] = w_sift * y
-            A[row, 4 * ki + 1] = w_sift * x
-            A[row, 4 * ki + 3] = w_sift
-            A[row, 4 * kj + 0] = -w_sift * v
-            A[row, 4 * kj + 1] = -w_sift * u
-            A[row, 4 * kj + 3] = -w_sift
-            row += 1
-
-    # 2. Soft GPS center anchors + weak north-up / unit-scale prior
     h0, w0 = images[0].shape[:2]
-    for idx in active:
-        k = idx_to_k[idx]
-        h_i, w_i = images[idx].shape[:2]
-        cx, cy = w_i * 0.5, h_i * 0.5
-        dx_gps, dy_gps = _get_gps_pixel_delta(coordinates[0], coordinates[idx], ref_lat, PPM)
-        gps_x = w0 * 0.5 + dx_gps
-        gps_y = h0 * 0.5 + dy_gps
 
-        # Anchor image 0 slightly tighter so canvas origin stays near (0, 0)
-        w_gps = GPS_REFINE_WEIGHT * (2.0 if idx == 0 else 1.0)
-        A[row, 4 * k + 0] = w_gps * cx
-        A[row, 4 * k + 1] = -w_gps * cy
-        A[row, 4 * k + 2] = w_gps
-        rhs[row] = w_gps * gps_x
-        row += 1
+    def _solve_once(targets_ab=None, w_ab_frac: float = ROT_PRIOR_WEIGHT_FRAC):
+        n_rows = len(valid_links) * 8 + n * 4
+        A = np.zeros((n_rows, n_vars), dtype=np.float64)
+        rhs = np.zeros(n_rows, dtype=np.float64)
+        row = 0
 
-        A[row, 4 * k + 0] = w_gps * cy
-        A[row, 4 * k + 1] = w_gps * cx
-        A[row, 4 * k + 3] = w_gps
-        rhs[row] = w_gps * gps_y
-        row += 1
+        # 1. Pairwise SIFT similarity constraints: H_i @ p == H_j @ (H_ij @ p)
+        for i, j, H_ij, inliers in valid_links:
+            ki, kj = idx_to_k[i], idx_to_k[j]
+            h_i, w_i = images[i].shape[:2]
+            pts = np.float32([
+                [0.25 * w_i, 0.25 * h_i],
+                [0.75 * w_i, 0.25 * h_i],
+                [0.75 * w_i, 0.75 * h_i],
+                [0.25 * w_i, 0.75 * h_i],
+            ]).reshape(-1, 1, 2)
+            qts = cv2.perspectiveTransform(pts, H_ij).reshape(-1, 2)
+            pts2 = pts.reshape(-1, 2)
+            w_sift = math.sqrt(max(float(inliers), 10.0)) * 0.5
 
-        # Weak north-up / unit-scale prior (images are already altitude-scaled & north-rotated)
-        w_rot = ROT_PRIOR_WEIGHT_FRAC * max(w_i, h_i)
-        A[row, 4 * k + 0] = w_rot
-        rhs[row] = w_rot * 1.0
-        row += 1
+            for (x, y), (u, v) in zip(pts2, qts):
+                # X equation: a_i*x - b_i*y + tx_i - a_j*u + b_j*v - tx_j = 0
+                A[row, 4 * ki + 0] = w_sift * x
+                A[row, 4 * ki + 1] = -w_sift * y
+                A[row, 4 * ki + 2] = w_sift
+                A[row, 4 * kj + 0] = -w_sift * u
+                A[row, 4 * kj + 1] = w_sift * v
+                A[row, 4 * kj + 2] = -w_sift
+                row += 1
+                # Y equation: b_i*x + a_i*y + ty_i - b_j*u - a_j*v - ty_j = 0
+                A[row, 4 * ki + 0] = w_sift * y
+                A[row, 4 * ki + 1] = w_sift * x
+                A[row, 4 * ki + 3] = w_sift
+                A[row, 4 * kj + 0] = -w_sift * v
+                A[row, 4 * kj + 1] = -w_sift * u
+                A[row, 4 * kj + 3] = -w_sift
+                row += 1
 
-        A[row, 4 * k + 1] = w_rot
-        rhs[row] = 0.0
-        row += 1
+        # 2. Soft GPS center anchors + rotation-preserving scale prior
+        for idx in active:
+            k = idx_to_k[idx]
+            h_i, w_i = images[idx].shape[:2]
+            cx, cy = w_i * 0.5, h_i * 0.5
+            dx_gps, dy_gps = _get_gps_pixel_delta(coordinates[0], coordinates[idx], ref_lat, PPM)
+            gps_x = w0 * 0.5 + dx_gps
+            gps_y = h0 * 0.5 + dy_gps
+
+            # Anchor image 0 slightly tighter so canvas origin stays near (0, 0)
+            w_gps = eff_gps_weight * (2.0 if idx == 0 else 1.0)
+            A[row, 4 * k + 0] = w_gps * cx
+            A[row, 4 * k + 1] = -w_gps * cy
+            A[row, 4 * k + 2] = w_gps
+            rhs[row] = w_gps * gps_x
+            row += 1
+
+            A[row, 4 * k + 0] = w_gps * cy
+            A[row, 4 * k + 1] = w_gps * cx
+            A[row, 4 * k + 3] = w_gps
+            rhs[row] = w_gps * gps_y
+            row += 1
+
+            w_ab = w_ab_frac * max(w_i, h_i)
+            ta, tb = (1.0, 0.0) if targets_ab is None else targets_ab[k]
+            A[row, 4 * k + 0] = w_ab
+            rhs[row] = w_ab * ta
+            row += 1
+
+            A[row, 4 * k + 1] = w_ab
+            rhs[row] = w_ab * tb
+            row += 1
+
+        sol, _, _, _ = np.linalg.lstsq(A[:row], rhs[:row], rcond=None)
+        return sol
 
     try:
-        sol, _, _, _ = np.linalg.lstsq(A[:row], rhs[:row], rcond=None)
+        # Pass 1: initial free-scale solve
+        sol = _solve_once(targets_ab=None, w_ab_frac=ROT_PRIOR_WEIGHT_FRAC)
+        # Pass 2 (2 iterations): keep each image's solved rotation theta_k,
+        # gently pull scale toward global median scale s_med.
+        if SCALE_LOCK_WEIGHT_FRAC > ROT_PRIOR_WEIGHT_FRAC:
+            for _ in range(2):
+                scales = [math.hypot(sol[4 * k], sol[4 * k + 1]) for k in range(n)]
+                s_med = float(np.median(scales))
+                if not (np.isfinite(s_med) and 0.35 <= s_med <= 2.8):
+                    break
+                targets_ab = []
+                for k in range(n):
+                    theta = math.atan2(sol[4 * k + 1], sol[4 * k])
+                    targets_ab.append((s_med * math.cos(theta), s_med * math.sin(theta)))
+                sol = _solve_once(targets_ab=targets_ab, w_ab_frac=SCALE_LOCK_WEIGHT_FRAC)
     except np.linalg.LinAlgError:
         return 0.0
 
@@ -388,16 +417,22 @@ def stitch_geolocated_images(images: List[np.ndarray],
                               skip_assembly: bool = False,
                               ppm: float = 30.0,
                               preview_path=None,
-                              progress_cb=None):
+                              progress_cb=None,
+                              render_images: Optional[List[np.ndarray]] = None,
+                              gps_weight: Optional[float] = None):
     """
-    GPS-guided SIFT stitcher using full 8-DOF homography, Voronoi seam
-    finding, and Laplacian pyramid blending.
+    GPS-guided SIFT stitcher using two-pass 4-DOF global pose-graph refinement,
+    per-channel RGB exposure compensation, content-aware DP optimal seams, and
+    6-level tile-cropped Laplacian pyramid blending.
 
+    images: Preprocessed images used for SIFT/AKAZE matching (typically CLAHE-enhanced
+        for high recall on smooth fields).
+    render_images: Optional natural-RGB images aligned 1:1 with `images` to use for
+        final blending and previews (two-stream pipeline: avoids CLAHE artifacts in
+        the rendered orthomosaic). Defaults to `images` when omitted.
+    gps_weight: Optional override for GPS_REFINE_WEIGHT in global pose refinement.
     preview_path: where to write the running unblended composite of everything
-        placed so far. None disables previews entirely. Previews only exist
-        during placement - blending builds Laplacian pyramids across the whole
-        placed set at once and produces no pixels until it finishes, so there
-        is nothing partial to show after placement ends.
+        placed so far. None disables previews entirely.
     progress_cb: called as progress_cb(phase, done, total) at phase boundaries
         and as countable work advances. done/total are None for phases with no
         per-unit measure. Never allowed to break the run - see _report.
@@ -408,6 +443,11 @@ def stitch_geolocated_images(images: List[np.ndarray],
         return None, [], {}
 
     num_images = len(images)
+    blend_images = (
+        render_images
+        if (render_images is not None and len(render_images) == num_images)
+        else images
+    )
 
     def _report(phase, done=None, total=None):
         """Progress reporting is diagnostic, so a broken callback must never
@@ -697,7 +737,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
                         placement_links.append((i, anc_idx, anc_H_rel, anc_inl))
                     _report("placing", len(placed_indices), num_images)
                     if i < 10 or placed_in_pass % preview_every == 0:
-                        _save_preview(images, placed_indices, placed_info, preview_path)
+                        _save_preview(blend_images, placed_indices, placed_info, preview_path)
 
             if placed_in_pass == 0:
                 print("No more images could be linked. Terminating passes.")
@@ -721,14 +761,14 @@ def stitch_geolocated_images(images: List[np.ndarray],
                 placed_info[i] = {"H": placed_H, "pos": positions[i], "gps_fallback": True}
                 print(f"  Image {i} placed by GPS fallback.")
                 _report("placing", len(placed_indices), num_images)
-        _save_preview(images, placed_indices, placed_info, preview_path)
+        _save_preview(blend_images, placed_indices, placed_info, preview_path)
 
         # --- GLOBAL POSE-GRAPH REFINEMENT + PARALLEL CROSS-LEG LOOP CLOSURE ---
         _report("refining", None, None)
         print(f"Refining poses globally with {len(placement_links)} placement constraints...")
         avg_delta = _refine_poses_global(
             images, placed_indices, placed_info, placement_links,
-            coordinates, ref_lat, PPM,
+            coordinates, ref_lat, PPM, gps_weight=gps_weight,
         )
         print(f"  Global pose-graph pass 1 complete (avg delta={avg_delta:.4f})")
 
@@ -802,7 +842,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
         if new_lc_links > 0:
             avg_delta2 = _refine_poses_global(
                 images, placed_indices, placed_info, placement_links,
-                coordinates, ref_lat, PPM,
+                coordinates, ref_lat, PPM, gps_weight=gps_weight,
             )
             print(
                 f"  Loop-closure pass added {new_lc_links} cross-leg link(s) "
@@ -1089,7 +1129,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
     # reported as a fake percentage.
     _report("blending", None, None)
     print("Assembling final map...")
-    canvas = _assemble_blended_map(images, placed_indices, placed_info)
+    canvas = _assemble_blended_map(blend_images, placed_indices, placed_info)
     return canvas, placed_indices, placed_info
 
 
@@ -1466,12 +1506,58 @@ def _compute_overlap_gains(images, placed_indices, H_canvases,
         return fallback_gains
 
 
+def _vignette_erode_kernel(img_shape) -> Optional[np.ndarray]:
+    """Return an erosion kernel (~21x21 on 1200px frames) that trims dark lens-vignetting rims."""
+    min_dim = min(int(img_shape[0]), int(img_shape[1]))
+    radius = min(10, max(0, int(round(min_dim * 0.011))))
+    if radius <= 0:
+        return None
+    k = 2 * radius + 1
+    return np.ones((k, k), dtype=np.uint8)
+
+
+def _valid_photo_mask(img: np.ndarray, erode_k: Optional[np.ndarray]) -> np.ndarray:
+    """Binary uint8 mask (0/255) of non-black photo pixels with optional vignette border trim."""
+    raw = (np.any(img > 5, axis=2)).astype(np.uint8) * 255
+    if erode_k is not None:
+        eroded = cv2.erode(raw, erode_k)
+        if np.any(eroded):
+            return eroded
+    return raw
+
+
+def _build_voronoi_label_map(images, placed_indices, H_canvases, canvas_w, canvas_h) -> np.ndarray:
+    """Fallback parallel distance-transform Voronoi seam assignment."""
+    print(f"Computing Voronoi seam labels ({NUM_WORKERS} workers)...")
+    label_map = np.full((canvas_h, canvas_w), -1, dtype=np.int32)
+    dist_map = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+
+    warp_args = [(i, images[idx], H_canvases[i], canvas_w, canvas_h)
+                 for i, idx in enumerate(placed_indices)]
+
+    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        for i, bounds, dist in executor.map(_warp_and_dist, warp_args):
+            if bounds is None or dist is None:
+                continue
+            x1, y1, x2, y2 = bounds
+            sub_dist = dist_map[y1:y2, x1:x2]
+            update = dist > sub_dist
+            sub_dist[update] = dist[update]
+            label_map[y1:y2, x1:x2][update] = i
+    return label_map
+
+
 def _assemble_blended_map(images, placed_indices, placed_info):
     """
-    Assemble orthomosaic using:
-    1. Voronoi seam assignment (distance-transform, parallel)
-    2. Laplacian pyramid blending (smooth seam transitions, streaming)
+    Assemble photorealistic orthomosaic using:
+    1. Vignette-safe border trim + downscaled tile warping (parallel)
+    2. Per-channel RGB exposure compensation (ChannelsCompensator, GainCompensator fallback)
+    3. Content-aware DP optimal seam finding (COLOR_GRAD, Voronoi fallback)
+    4. 6-level tile-cropped parallel Laplacian pyramid blending
     """
+    if not placed_indices:
+        return None
+
     # Compute canvas bounds
     all_pts = []
     for idx in placed_indices:
@@ -1492,11 +1578,11 @@ def _assemble_blended_map(images, placed_indices, placed_info):
         return images[placed_indices[0]]
 
     scale = min(1.0, MAX_CANVAS_DIM / canvas_w, MAX_CANVAS_DIM / canvas_h)
-    # Memory-adaptive scale: keep float32 Laplacian accumulator under BLEND_MEM_BUDGET
+    # Memory-adaptive scale: geometric pyramid sum (~4/3 of level 0) for 3ch + 1ch float32
     raw_w = int((xmax - xmin) * scale)
     raw_h = int((ymax - ymin) * scale)
-    # accum: LEVELS × H × W × 3 float32; weight_accum: LEVELS × H × W × 1 float32
-    accum_bytes = raw_w * raw_h * LAPLACIAN_LEVELS * 4 * 4  # 3ch + 1ch weight
+    pyramid_factor = sum(0.25 ** lvl for lvl in range(LAPLACIAN_LEVELS))
+    accum_bytes = raw_w * raw_h * pyramid_factor * 4 * 4  # 3ch + 1ch weight, float32
     if accum_bytes > BLEND_MEM_BUDGET:
         mem_scale = (BLEND_MEM_BUDGET / accum_bytes) ** 0.5
         scale *= mem_scale
@@ -1510,36 +1596,143 @@ def _assemble_blended_map(images, placed_indices, placed_info):
 
     # Pre-compute canvas homographies for all images
     H_canvases = [T.dot(placed_info[idx]["H"]) for idx in placed_indices]
+    n_placed = len(placed_indices)
+    erode_kernels = [_vignette_erode_kernel(images[idx].shape) for idx in placed_indices]
 
-    # --- Phase 1: Build Voronoi label map (parallel cropped warp+dist) ---
-    print(f"Computing Voronoi seam labels ({NUM_WORKERS} workers)...")
-    label_map = np.full((canvas_h, canvas_w), -1, dtype=np.int32)
-    dist_map = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    # --- Phase 1: Downscaled warps + Per-Channel RGB Gain + Content-Aware DP Seams ---
+    seam_scale = min(float(SEAM_SCALE), float(SEAM_MAX_DIM) / max(1, canvas_w, canvas_h))
+    # Avoid ultra-tiny downscales on small canvases (e.g. unit tests)
+    if max(canvas_w, canvas_h) <= SEAM_MAX_DIM:
+        seam_scale = max(seam_scale, min(1.0, 400.0 / max(1, canvas_w, canvas_h)))
+    sw = max(1, int(round(canvas_w * seam_scale)))
+    sh = max(1, int(round(canvas_h * seam_scale)))
+    S_seam = np.diag([seam_scale, seam_scale, 1.0])
 
-    warp_args = [(i, images[idx], H_canvases[i], canvas_w, canvas_h)
-                 for i, idx in enumerate(placed_indices)]
+    def _warp_seam_one(i):
+        idx = placed_indices[i]
+        Hs = S_seam.dot(H_canvases[i])
+        bounds = _tile_bounds_for_image(images[idx].shape, Hs, sw, sh, margin=2, align=1)
+        if bounds is None:
+            return i, None, None, None
+        x1, y1, x2, y2 = bounds
+        tw, th = x2 - x1, y2 - y1
+        Ts = np.array([[1.0, 0.0, -x1], [0.0, 1.0, -y1], [0.0, 0.0, 1.0]], dtype=np.float64)
+        im = images[idx]
+        raw_mask = _valid_photo_mask(im, erode_kernels[i])
+        w_im = cv2.warpPerspective(
+            im, Ts.dot(Hs), (tw, th),
+            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        w_m = cv2.warpPerspective(
+            raw_mask, Ts.dot(Hs), (tw, th),
+            flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        w_m = (w_m > 127).astype(np.uint8) * 255
+        if not np.any(w_m):
+            return i, None, None, None
+        return i, (x1, y1), w_im, w_m
 
+    valid_is, corners_s, warps_s, masks_s = [], [], [], []
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        for i, bounds, dist in executor.map(_warp_and_dist, warp_args):
-            if bounds is None or dist is None:
-                continue
-            x1, y1, x2, y2 = bounds
-            sub_dist = dist_map[y1:y2, x1:x2]
-            update = dist > sub_dist
-            sub_dist[update] = dist[update]
-            label_map[y1:y2, x1:x2][update] = i
-    del dist_map
+        for i, c_xy, w_im, w_m in executor.map(_warp_seam_one, range(n_placed)):
+            if c_xy is not None:
+                valid_is.append(i)
+                corners_s.append(c_xy)
+                warps_s.append(w_im)
+                masks_s.append(w_m)
 
-    # --- Gain compensation: estimate exposure correction from actual overlaps ---
-    gains = np.ones(len(placed_indices), dtype=np.float32)
-    if GAIN_COMPENSATION:
-        print(f"Computing overlap-based gain compensation (scale={GAIN_SCALE})...")
-        gains = _compute_overlap_gains(
-            images, placed_indices, H_canvases, canvas_w, canvas_h, GAIN_SCALE
-        )
-        print(
-            f"  Gains range {float(gains.min()):.3f}..{float(gains.max()):.3f}"
-        )
+    # Per-channel RGB exposure compensation (ChannelsCompensator -> GainCompensator fallback)
+    rgb_gains = [np.ones(3, dtype=np.float32) for _ in range(n_placed)]
+    warps_s_gain = list(warps_s)
+    if GAIN_COMPENSATION and len(valid_is) >= 2:
+        print(f"Computing per-channel RGB gain compensation ({len(valid_is)} tiles, scale={seam_scale:.2f})...")
+        compensator = None
+        try:
+            compensator = cv2.detail.ChannelsCompensator(1)
+            compensator.feed(corners_s, [cv2.UMat(w) for w in warps_s], [cv2.UMat(m) for m in masks_s])
+        except Exception:
+            try:
+                compensator = cv2.detail.GainCompensator(1)
+                compensator.feed(corners_s, [cv2.UMat(w) for w in warps_s], [cv2.UMat(m) for m in masks_s])
+            except Exception as exc:
+                print(f"  Gain compensator unavailable ({exc}); leaving gains at 1.0.")
+                compensator = None
+
+        if compensator is not None:
+            warps_s_gain = []
+            for k, orig_i in enumerate(valid_is):
+                wg = warps_s[k].copy()
+                try:
+                    compensator.apply(k, corners_s[k], wg, masks_s[k])
+                except Exception:
+                    pass
+                warps_s_gain.append(wg)
+                m = masks_s[k] > 0
+                if np.any(m):
+                    g = [
+                        float(np.clip(
+                            (float(np.mean(wg[:, :, ch][m])) + 1e-3)
+                            / (float(np.mean(warps_s[k][:, :, ch][m])) + 1e-3),
+                            GAIN_CLIP[0], GAIN_CLIP[1],
+                        ))
+                        for ch in range(3)
+                    ]
+                    rgb_gains[orig_i] = np.array(g, dtype=np.float32)
+            all_g = np.array([rgb_gains[i] for i in valid_is], dtype=np.float32)
+            print(f"  RGB gains range {float(all_g.min()):.3f}..{float(all_g.max()):.3f}")
+
+    # Content-aware DP optimal seams on gain-matched RGB (falls back to Voronoi if unavailable)
+    label_map = None
+    feather_sigma = float(SEAM_FEATHER_SIGMA)
+    if len(valid_is) >= 2:
+        try:
+            seam_finder_cls = getattr(cv2, "detail_DpSeamFinder", None)
+            if seam_finder_cls is None:
+                seam_finder_cls = getattr(cv2.detail, "DpSeamFinder", None)
+            if seam_finder_cls is not None:
+                print(f"Finding content-aware DP seams ({len(valid_is)} tiles)...")
+                seam_masks_u = [cv2.UMat(m.copy()) for m in masks_s]
+                warps_f32_u = [cv2.UMat(w.astype(np.float32)) for w in warps_s_gain]
+                sf = seam_finder_cls("COLOR_GRAD")
+                sf.find(warps_f32_u, corners_s, seam_masks_u)
+                seam_masks_s = [u.get() for u in seam_masks_u]
+
+                lm = np.full((canvas_h, canvas_w), -1, dtype=np.int32)
+                for k, orig_i in enumerate(valid_is):
+                    x1s, y1s = corners_s[k]
+                    sm = seam_masks_s[k]
+                    x1 = int(round(x1s / seam_scale))
+                    y1 = int(round(y1s / seam_scale))
+                    x2 = min(canvas_w, int(round((x1s + sm.shape[1]) / seam_scale)))
+                    y2 = min(canvas_h, int(round((y1s + sm.shape[0]) / seam_scale)))
+                    if x2 <= x1 or y2 <= y1:
+                        continue
+                    sm_up = cv2.resize(sm, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST)
+                    lm[y1:y2, x1:x2][sm_up > 127] = orig_i
+                if np.any(lm >= 0):
+                    label_map = lm
+        except Exception as exc:
+            print(f"  DP seam finder failed ({exc}); falling back to Voronoi seams.")
+            label_map = None
+    elif len(valid_is) == 1:
+        orig_i = valid_is[0]
+        x1s, y1s = corners_s[0]
+        sm = masks_s[0]
+        x1 = int(round(x1s / seam_scale))
+        y1 = int(round(y1s / seam_scale))
+        x2 = min(canvas_w, int(round((x1s + sm.shape[1]) / seam_scale)))
+        y2 = min(canvas_h, int(round((y1s + sm.shape[0]) / seam_scale)))
+        label_map = np.full((canvas_h, canvas_w), -1, dtype=np.int32)
+        if x2 > x1 and y2 > y1:
+            sm_up = cv2.resize(sm, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST)
+            label_map[y1:y2, x1:x2][sm_up > 127] = orig_i
+
+    if label_map is None:
+        label_map = _build_voronoi_label_map(images, placed_indices, H_canvases, canvas_w, canvas_h)
+        feather_sigma = float(VORONOI_FEATHER_SIGMA)
+
+    # Free downscaled seam intermediates before allocating full pyramid
+    del warps_s, warps_s_gain, masks_s
 
     # --- Phase 2: Cropped parallel Laplacian pyramid blend ---
     print(f"Building {LAPLACIAN_LEVELS}-level Laplacian pyramid accumulator ({NUM_WORKERS} workers, tile-cropped)...")
@@ -1551,11 +1744,11 @@ def _assemble_blended_map(images, placed_indices, placed_info):
         level_shapes.append((ch, cw))
         ch, cw = (ch + 1) // 2, (cw + 1) // 2
 
-    accum = [np.zeros((*sh, 3), dtype=np.float32) for sh in level_shapes]
-    weight_accum = [np.zeros(sh, dtype=np.float32) for sh in level_shapes]
+    accum = [np.zeros((*sh_l, 3), dtype=np.float32) for sh_l in level_shapes]
+    weight_accum = [np.zeros(sh_l, dtype=np.float32) for sh_l in level_shapes]
 
     align = 1 << (LAPLACIAN_LEVELS - 1)
-    tile_margin = max(64, align * 4)
+    tile_margin = max(64, align * 2)
 
     def _blend_one_tile(i):
         idx = placed_indices[i]
@@ -1567,21 +1760,31 @@ def _assemble_blended_map(images, placed_indices, placed_info):
             return None
         x1, y1, x2, y2 = bounds
         tw, th = x2 - x1, y2 - y1
-        # Fast skip if Voronoi never assigned any pixels to this image
-        voronoi_mask = (label_map[y1:y2, x1:x2] == i)
-        if not np.any(voronoi_mask):
+        # Fast skip if seam assignment gave no pixels to this image
+        seam_mask = (label_map[y1:y2, x1:x2] == i)
+        if not np.any(seam_mask):
             return None
 
         T_shift = np.array([[1.0, 0.0, -x1], [0.0, 1.0, -y1], [0.0, 0.0, 1.0]], dtype=np.float64)
+        H_tile = T_shift.dot(H_canvases[i])
+        im = images[idx]
+        raw_m = _valid_photo_mask(im, erode_kernels[i])
         warped = cv2.warpPerspective(
-            images[idx], T_shift.dot(H_canvases[i]), (tw, th),
+            im, H_tile, (tw, th),
             borderMode=cv2.BORDER_CONSTANT, borderValue=0,
         ).astype(np.float32)
-        warped *= gains[i]
+        w_valid = cv2.warpPerspective(
+            raw_m, H_tile, (tw, th),
+            flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        ) > 127
+        warped *= rgb_gains[i][None, None, :]
 
-        voronoi_w = voronoi_mask.astype(np.float32)
-        if VORONOI_FEATHER_SIGMA > 0:
-            voronoi_w = cv2.GaussianBlur(voronoi_w, (0, 0), float(VORONOI_FEATHER_SIGMA))
+        seam_w = (seam_mask & w_valid).astype(np.float32)
+        if not np.any(seam_w > 0):
+            return None
+        if feather_sigma > 0:
+            seam_w = cv2.GaussianBlur(seam_w, (0, 0), feather_sigma)
+        seam_w[~w_valid] = 0.0
 
         tile_shapes = []
         sh_h, sh_w = th, tw
@@ -1590,15 +1793,15 @@ def _assemble_blended_map(images, placed_indices, placed_info):
             sh_h, sh_w = (sh_h + 1) // 2, (sh_w + 1) // 2
 
         lp = _build_laplacian_pyramid(warped, LAPLACIAN_LEVELS, tile_shapes)
-        gp_w = _build_gaussian_pyramid(voronoi_w, LAPLACIAN_LEVELS, tile_shapes)
+        gp_w = _build_gaussian_pyramid(seam_w, LAPLACIAN_LEVELS, tile_shapes)
         weighted_lp = [lp[lvl] * gp_w[lvl][:, :, np.newaxis] for lvl in range(LAPLACIAN_LEVELS)]
         return (x1, y1, weighted_lp, gp_w)
 
     # Stream in small batches of NUM_WORKERS so peak RAM stays tiny while saturating CPU cores
     blended_cnt = 0
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        for batch_start in range(0, len(placed_indices), NUM_WORKERS):
-            batch_ids = list(range(batch_start, min(batch_start + NUM_WORKERS, len(placed_indices))))
+        for batch_start in range(0, n_placed, NUM_WORKERS):
+            batch_ids = list(range(batch_start, min(batch_start + NUM_WORKERS, n_placed)))
             for tile_res in executor.map(_blend_one_tile, batch_ids):
                 blended_cnt += 1
                 if tile_res is not None:
@@ -1614,30 +1817,21 @@ def _assemble_blended_map(images, placed_indices, placed_info):
                             accum[lvl][gy : gy + lh, gx : gx + lw] += weighted_lp[lvl][:lh, :lw]
                             weight_accum[lvl][gy : gy + lh, gx : gx + lw] += w_2d[:lh, :lw]
                 if blended_cnt % 50 == 0:
-                    print(f"  Blended {blended_cnt}/{len(placed_indices)} images...")
+                    print(f"  Blended {blended_cnt}/{n_placed} images...")
 
     del label_map
 
     # Reconstruct from normalized Laplacian pyramid
-    # Normalize each level: weighted_laplacian / weight_sum before reconstruction
     print("Reconstructing from pyramid...")
     result = accum[-1] / np.maximum(weight_accum[-1][:, :, np.newaxis], 1e-6)
     for lvl in range(LAPLACIAN_LEVELS - 2, -1, -1):
-        th, tw = level_shapes[lvl]
-        result = cv2.pyrUp(result, dstsize=(tw, th))
-        norm = np.maximum(weight_accum[lvl][:th, :tw, np.newaxis], 1e-6)
-        result += accum[lvl][:th, :tw] / norm
+        th_l, tw_l = level_shapes[lvl]
+        result = cv2.pyrUp(result, dstsize=(tw_l, th_l))
+        norm = np.maximum(weight_accum[lvl][:th_l, :tw_l, np.newaxis], 1e-6)
+        result += accum[lvl][:th_l, :tw_l] / norm
 
     filled = np.clip(result, 0, 255).astype(np.uint8)
-
-    # Fill hairline black seam gaps left by warpPerspective edge interpolation
-    coverage = np.any(filled > 10, axis=2).astype(np.uint8)
-    kernel = np.ones((11, 11), np.uint8)
-    dilated = cv2.dilate(coverage, kernel)
-    gap_mask = ((dilated > 0) & (coverage == 0)).astype(np.uint8)
-    if gap_mask.any():
-        filled = cv2.inpaint(filled, gap_mask * 255, 5, cv2.INPAINT_TELEA)
-
+    filled[weight_accum[0] <= 0.05] = 0
     return filled
 
 
