@@ -1,17 +1,38 @@
 import cv2
 import numpy as np
 import gc
+import math
 import os
+import sys
 from pathlib import Path
 from typing import List, Tuple, Dict
 from concurrent.futures import ThreadPoolExecutor
 
-cv2.setNumThreads(1)
+
+def _init_opencv_threads() -> int:
+    env_threads = os.environ.get("STITCHER_CV_THREADS") or os.environ.get("OPENCV_NUM_THREADS")
+    if env_threads:
+        try:
+            n = max(1, int(env_threads))
+            cv2.setNumThreads(n)
+            return n
+        except ValueError:
+            pass
+    if sys.platform == "darwin":
+        cv2.setNumThreads(1)
+        return 1
+    n = max(1, min(4, os.cpu_count() or 4))
+    cv2.setNumThreads(n)
+    return n
+
+
+_init_opencv_threads()
 cv2.ocl.setUseOpenCL(False)
 
 MAX_CANVAS_DIM = 10000
 NEIGHBOR_RADIUS_M = 150.0
 MAX_ANCHORS = 8
+MAX_LINKS_PER_IMAGE = 4   # Keep up to 4 valid anchors per image for loop closure
 RATIO_TEST = 0.75         # Lowe's recommended threshold; tighter reduces false matches in repetitive terrain
 RANSAC_REPROJ = 6.0
 SIFT_FEATURES = 6000
@@ -20,7 +41,7 @@ CLAHE_CLIP = 2.0
 CLAHE_TILE = 8
 AKAZE_THRESH = 0.005
 AKAZE_RATIO_TEST = 0.90
-GPS_DIR_COS_MIN = 0.35    # Require SIFT-predicted direction within ~70° of GPS direction
+GPS_DIR_COS_MIN = 0.35    # Require SIFT-predicted direction within ~70 deg of GPS direction
 GPS_MAG_MIN = 0.1
 GPS_MAG_MAX = 2.5         # Reject if SIFT says image is >2.5x farther than GPS suggests
 GPS_MIN_DIST_M = 2.0
@@ -28,6 +49,10 @@ GPS_ABS_MAX_M = 22.0              # GPS absolute position tolerance; beyond this
 GPS_ABS_CORRECT_MIN_INLIERS = 30  # If inliers >= this and GPS abs fails, shift chain to GPS position instead of rejecting
 MIN_PLACEMENT_INLIERS = 25        # Minimum RANSAC inliers for passes 2+ (lenient for harder datasets)
 MIN_PLACEMENT_INLIERS_PASS1 = 50  # Stricter floor for pass 1 (sparse anchor graph = higher bad-seed risk)
+LOOP_CLOSURE_MIN_INLIERS = 40     # Minimum RANSAC inliers for cross-leg loop-closure links
+LOOP_CLOSURE_MAX_NEIGHBORS = 3    # Max unlinked spatial neighbors checked per image
+GPS_REFINE_WEIGHT = 0.6           # Soft GPS anchor weight in global similarity pose-graph solve
+ROT_PRIOR_WEIGHT_FRAC = 0.25      # Soft unit-scale / north-up prior weight fraction of image size
 
 PREVIEW_EVERY = 25
 REFINE_MAX_ITERS = 40
@@ -161,6 +186,159 @@ def _make_akaze():
         return None
 
 
+def _make_sift_matcher():
+    """Fast FLANN KD-Tree matcher for float32 SIFT descriptors (falls back to BF)."""
+    try:
+        return cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=50))
+    except Exception:
+        return cv2.BFMatcher(cv2.NORM_L2)
+
+
+def _knn_good_matches(matcher, des_new, des_ref, ratio_test: float, is_float: bool = True):
+    """Run k=2 KNN matching + Lowe ratio test with safe dtype/size guards."""
+    if des_new is None or des_ref is None or len(des_new) < 2 or len(des_ref) < 2:
+        return []
+    if is_float:
+        d1 = np.ascontiguousarray(des_new, dtype=np.float32)
+        d2 = np.ascontiguousarray(des_ref, dtype=np.float32)
+    else:
+        d1, d2 = des_new, des_ref
+    try:
+        matches = matcher.knnMatch(d1, d2, k=2)
+    except cv2.error:
+        return []
+    return [pair[0] for pair in matches if len(pair) == 2 and pair[0].distance < ratio_test * pair[1].distance]
+
+
+def _refine_poses_global(
+    images: List[np.ndarray],
+    placed_indices: List[int],
+    placed_info: Dict,
+    placement_links: List[Tuple[int, int, np.ndarray, int]],
+    coordinates: List[Tuple[float, float]],
+    ref_lat: float,
+    PPM: float,
+) -> float:
+    """
+    Globally solve 4-DOF similarity transforms H_k = [[a, -b, tx], [b, a, ty], [0, 0, 1]]
+    using weighted linear least squares over:
+      1. All pairwise SIFT/AKAZE placement & loop-closure links (4 points per link)
+      2. Soft GPS center anchors (prevents multi-leg hinge drift over repetitive terrain)
+      3. Weak north-up / unit-scale prior (prevents scale collapse)
+
+    Returns mean absolute change across updated H matrices.
+    """
+    active = [idx for idx in placed_indices if idx in placed_info and not placed_info[idx].get("gps_fallback", False)]
+    if len(active) < 2 or not placement_links:
+        return 0.0
+
+    idx_to_k = {idx: k for k, idx in enumerate(active)}
+    valid_links = [
+        (i, j, H_ij, inl)
+        for (i, j, H_ij, inl) in placement_links
+        if i in idx_to_k and j in idx_to_k
+    ]
+    if not valid_links:
+        return 0.0
+
+    n = len(active)
+    n_vars = 4 * n  # per image: [a_k, b_k, tx_k, ty_k]
+    n_rows = len(valid_links) * 8 + n * 4
+    A = np.zeros((n_rows, n_vars), dtype=np.float64)
+    rhs = np.zeros(n_rows, dtype=np.float64)
+    row = 0
+
+    # 1. Pairwise SIFT similarity constraints: H_i @ p == H_j @ (H_ij @ p)
+    for i, j, H_ij, inliers in valid_links:
+        ki, kj = idx_to_k[i], idx_to_k[j]
+        h_i, w_i = images[i].shape[:2]
+        pts = np.float32([
+            [0.25 * w_i, 0.25 * h_i],
+            [0.75 * w_i, 0.25 * h_i],
+            [0.75 * w_i, 0.75 * h_i],
+            [0.25 * w_i, 0.75 * h_i],
+        ]).reshape(-1, 1, 2)
+        qts = cv2.perspectiveTransform(pts, H_ij).reshape(-1, 2)
+        pts2 = pts.reshape(-1, 2)
+        w_sift = math.sqrt(max(float(inliers), 10.0)) * 0.5
+
+        for (x, y), (u, v) in zip(pts2, qts):
+            # X equation: a_i*x - b_i*y + tx_i - a_j*u + b_j*v - tx_j = 0
+            A[row, 4 * ki + 0] = w_sift * x
+            A[row, 4 * ki + 1] = -w_sift * y
+            A[row, 4 * ki + 2] = w_sift
+            A[row, 4 * kj + 0] = -w_sift * u
+            A[row, 4 * kj + 1] = w_sift * v
+            A[row, 4 * kj + 2] = -w_sift
+            row += 1
+            # Y equation: b_i*x + a_i*y + ty_i - b_j*u - a_j*v - ty_j = 0
+            A[row, 4 * ki + 0] = w_sift * y
+            A[row, 4 * ki + 1] = w_sift * x
+            A[row, 4 * ki + 3] = w_sift
+            A[row, 4 * kj + 0] = -w_sift * v
+            A[row, 4 * kj + 1] = -w_sift * u
+            A[row, 4 * kj + 3] = -w_sift
+            row += 1
+
+    # 2. Soft GPS center anchors + weak north-up / unit-scale prior
+    h0, w0 = images[0].shape[:2]
+    for idx in active:
+        k = idx_to_k[idx]
+        h_i, w_i = images[idx].shape[:2]
+        cx, cy = w_i * 0.5, h_i * 0.5
+        dx_gps, dy_gps = _get_gps_pixel_delta(coordinates[0], coordinates[idx], ref_lat, PPM)
+        gps_x = w0 * 0.5 + dx_gps
+        gps_y = h0 * 0.5 + dy_gps
+
+        # Anchor image 0 slightly tighter so canvas origin stays near (0, 0)
+        w_gps = GPS_REFINE_WEIGHT * (2.0 if idx == 0 else 1.0)
+        A[row, 4 * k + 0] = w_gps * cx
+        A[row, 4 * k + 1] = -w_gps * cy
+        A[row, 4 * k + 2] = w_gps
+        rhs[row] = w_gps * gps_x
+        row += 1
+
+        A[row, 4 * k + 0] = w_gps * cy
+        A[row, 4 * k + 1] = w_gps * cx
+        A[row, 4 * k + 3] = w_gps
+        rhs[row] = w_gps * gps_y
+        row += 1
+
+        # Weak north-up / unit-scale prior (images are already altitude-scaled & north-rotated)
+        w_rot = ROT_PRIOR_WEIGHT_FRAC * max(w_i, h_i)
+        A[row, 4 * k + 0] = w_rot
+        rhs[row] = w_rot * 1.0
+        row += 1
+
+        A[row, 4 * k + 1] = w_rot
+        rhs[row] = 0.0
+        row += 1
+
+    try:
+        sol, _, _, _ = np.linalg.lstsq(A[:row], rhs[:row], rcond=None)
+    except np.linalg.LinAlgError:
+        return 0.0
+
+    # Validate all solved transforms before committing
+    candidate_Hs = {}
+    for idx in active:
+        k = idx_to_k[idx]
+        a, b, tx, ty = sol[4 * k : 4 * k + 4]
+        scale = math.hypot(a, b)
+        if not (np.isfinite(scale) and 0.45 <= scale <= 2.2 and np.isfinite(tx) and np.isfinite(ty)):
+            return 0.0
+        H_new = np.array([[a, -b, tx], [b, a, ty], [0.0, 0.0, 1.0]], dtype=np.float64)
+        if not _valid_H(H_new):
+            return 0.0
+        candidate_Hs[idx] = H_new
+
+    deltas = []
+    for idx, H_new in candidate_Hs.items():
+        deltas.append(float(np.mean(np.abs(H_new - placed_info[idx]["H"]))))
+        placed_info[idx]["H"] = H_new
+    return float(np.mean(deltas)) if deltas else 0.0
+
+
 def _extract_one(args):
     """Extract SIFT(primary) + AKAZE(fallback) features for one image."""
     i, img = args
@@ -254,12 +432,12 @@ def stitch_geolocated_images(images: List[np.ndarray],
                 print(f"  Extracted {i+1}/{num_images}")
     _report("placing", len(placed_indices), num_images)
 
-    bf_l2 = cv2.BFMatcher(cv2.NORM_L2)
+    sift_matcher = _make_sift_matcher()
     bf_ham = cv2.BFMatcher(cv2.NORM_HAMMING)
     unplaced = set(range(1, num_images))
     pass_num = 1
-    # Collect (i, anchor, H_i_to_anchor) from successful placements for refinement
-    placement_links: List[Tuple[int, int, np.ndarray]] = []
+    # Collect (i, anchor, H_i_to_anchor, inliers) from successful placements & loop closures
+    placement_links: List[Tuple[int, int, np.ndarray, int]] = []
 
     def _try_link_candidate(
         i: int,
@@ -273,6 +451,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
         matcher,
         ratio_test: float,
         pass_min: int,
+        is_float: bool = True,
     ):
         if des_new is None or des_ref is None:
             return None
@@ -281,8 +460,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
         if len(kp_ref) < max(pass_min, match_threshold // 2):
             return None
 
-        matches = matcher.knnMatch(des_new, des_ref, k=2)
-        good = [m for m, n in matches if m.distance < ratio_test * n.distance]
+        good = _knn_good_matches(matcher, des_new, des_ref, ratio_test, is_float=is_float)
         if len(good) < max(pass_min, match_threshold // 2):
             return None
 
@@ -399,48 +577,50 @@ def stitch_geolocated_images(images: List[np.ndarray],
 
             best_H_to_map = None
             best_anchor = None
-            best_H_rel = None
             max_inliers = -1
+            valid_anchor_links: List[Tuple[int, np.ndarray, int]] = []
 
-            # Stricter inlier floor in pass 1 — sparse anchor graph means one bad
+            # Stricter inlier floor in pass 1 -- sparse anchor graph means one bad
             # seed can propagate to many images; loosen in later passes for harder datasets.
             pass_min = MIN_PLACEMENT_INLIERS_PASS1 if pass_num == 1 else MIN_PLACEMENT_INLIERS
 
             for idx, _ in potential_anchors[:MAX_ANCHORS]:
                 kp_s_ref, des_s_ref, kp_a_ref, des_a_ref = img_features[idx]
 
-                # SIFT remains primary matching path.
+                # SIFT remains primary matching path (FLANN KD-Tree).
                 candidate = _try_link_candidate(
                     i, idx, h_n, w_n,
                     kp_s_new, des_s_new, kp_s_ref, des_s_ref,
-                    bf_l2, RATIO_TEST, pass_min,
+                    sift_matcher, RATIO_TEST, pass_min, is_float=True,
                 )
                 # AKAZE is only a conditional fallback if SIFT can't link this anchor.
                 if candidate is None:
                     candidate = _try_link_candidate(
                         i, idx, h_n, w_n,
                         kp_a_new, des_a_new, kp_a_ref, des_a_ref,
-                        bf_ham, AKAZE_RATIO_TEST, pass_min,
+                        bf_ham, AKAZE_RATIO_TEST, pass_min, is_float=False,
                     )
                 if candidate is None:
                     continue
 
                 H_cand_norm, H_rel, inliers = candidate
+                valid_anchor_links.append((idx, H_rel, inliers))
                 if inliers > max_inliers:
                     max_inliers = inliers
                     best_H_to_map = H_cand_norm
                     best_anchor = idx
-                    best_H_rel = H_rel
 
             if best_H_to_map is not None:
-                print(f"  Image {i} placed (anchor={best_anchor}, inliers={max_inliers})")
+                print(f"  Image {i} placed (anchor={best_anchor}, inliers={max_inliers}, links={len(valid_anchor_links)})")
                 placed_indices.append(i)
                 placed_info[i] = {"H": best_H_to_map}
                 unplaced.remove(i)
                 placed_in_pass += 1
                 _grid_add(placed_grid, i, positions[i], cell_size)
-                # Record for refinement: H_rel maps i → anchor
-                placement_links.append((i, best_anchor, best_H_rel))
+                # Keep top valid links (not just best_anchor) to enable multi-leg loop closure
+                valid_anchor_links.sort(key=lambda x: x[2], reverse=True)
+                for anc_idx, anc_H_rel, anc_inl in valid_anchor_links[:MAX_LINKS_PER_IMAGE]:
+                    placement_links.append((i, anc_idx, anc_H_rel, anc_inl))
                 _report("placing", len(placed_indices), num_images)
                 if i < 10 or placed_in_pass % preview_every == 0:
                     _save_preview(images, placed_indices, placed_info, preview_path)
@@ -469,46 +649,66 @@ def stitch_geolocated_images(images: List[np.ndarray],
             _report("placing", len(placed_indices), num_images)
     _save_preview(images, placed_indices, placed_info, preview_path)
 
-    # --- GLOBAL REFINEMENT ---
-    # Reuse already-computed placement H_rels (no extra SIFT matching needed).
+    # --- GLOBAL POSE-GRAPH REFINEMENT + CROSS-LEG LOOP CLOSURE ---
     _report("refining", None, None)
-    print(f"Refining poses with {len(placement_links)} placement constraints...")
-    for iteration in range(REFINE_MAX_ITERS):
-        total_delta, count_delta = 0.0, 0
-        for i, j, H_ij in placement_links:
-            if i not in placed_info or j not in placed_info:
+    print(f"Refining poses globally with {len(placement_links)} placement constraints...")
+    avg_delta = _refine_poses_global(
+        images, placed_indices, placed_info, placement_links,
+        coordinates, ref_lat, PPM,
+    )
+    print(f"  Global pose-graph pass 1 complete (avg delta={avg_delta:.4f})")
+
+    # Discover cross-leg loop closures between spatially overlapping non-adjacent images
+    existing_pairs = {(min(a, b), max(a, b)) for (a, b, _, _) in placement_links}
+    active_for_lc = [
+        idx for idx in placed_indices
+        if idx in placed_info and not placed_info[idx].get("gps_fallback", False)
+    ]
+    solved_centers = {}
+    for idx in active_for_lc:
+        h_i, w_i = images[idx].shape[:2]
+        c_pt = cv2.perspectiveTransform(
+            np.float32([[[w_i * 0.5, h_i * 0.5]]]), placed_info[idx]["H"]
+        )[0][0]
+        solved_centers[idx] = c_pt
+
+    new_lc_links = 0
+    for ii, i in enumerate(active_for_lc):
+        h_i, w_i = images[i].shape[:2]
+        max_sep_px = 0.85 * max(h_i, w_i)
+        cands = []
+        for j in active_for_lc[ii + 1 :]:
+            if abs(i - j) < 3 or (min(i, j), max(i, j)) in existing_pairs:
                 continue
-            H_i = placed_info[i]["H"]
-            H_j = placed_info[j]["H"]
+            d_px = float(np.linalg.norm(solved_centers[i] - solved_centers[j]))
+            if d_px < max_sep_px:
+                cands.append((d_px, j))
+        cands.sort(key=lambda x: x[0])
+        kp_s_i, des_s_i, _, _ = img_features[i]
+        for _, j in cands[:LOOP_CLOSURE_MAX_NEIGHBORS]:
+            kp_s_j, des_s_j, _, _ = img_features[j]
+            cand = _try_link_candidate(
+                i, j, h_i, w_i,
+                kp_s_i, des_s_i, kp_s_j, des_s_j,
+                sift_matcher, RATIO_TEST, LOOP_CLOSURE_MIN_INLIERS, is_float=True,
+            )
+            if cand is not None:
+                _, H_rel, inl = cand
+                placement_links.append((i, j, H_rel, inl))
+                existing_pairs.add((min(i, j), max(i, j)))
+                new_lc_links += 1
 
-            try:
-                target_i = H_j.dot(H_ij)
-                new_i = (1 - REFINE_STEP) * H_i + REFINE_STEP * target_i
-                if abs(new_i[2, 2]) > 1e-10:
-                    new_i /= new_i[2, 2]
-                if _valid_H(new_i):
-                    total_delta += float(np.mean(np.abs(new_i - H_i)))
-                    count_delta += 1
-                    placed_info[i]["H"] = new_i
-
-                H_ji = np.linalg.inv(H_ij)
-                target_j = placed_info[i]["H"].dot(H_ji)
-                new_j = (1 - REFINE_STEP) * H_j + REFINE_STEP * target_j
-                if abs(new_j[2, 2]) > 1e-10:
-                    new_j /= new_j[2, 2]
-                if _valid_H(new_j):
-                    total_delta += float(np.mean(np.abs(new_j - H_j)))
-                    count_delta += 1
-                    placed_info[j]["H"] = new_j
-            except (np.linalg.LinAlgError, Exception):
-                continue
-
-        avg_delta = (total_delta / count_delta) if count_delta > 0 else 0.0
-        if (iteration + 1) % 10 == 0:
-            print(f"  Refinement iter {iteration+1}/{REFINE_MAX_ITERS} (avg Δ={avg_delta:.6f})")
-        if avg_delta < REFINE_EARLY_STOP:
-            print(f"  Early stop at iter {iteration+1} (avg Δ={avg_delta:.6f})")
-            break
+    if new_lc_links > 0:
+        avg_delta2 = _refine_poses_global(
+            images, placed_indices, placed_info, placement_links,
+            coordinates, ref_lat, PPM,
+        )
+        print(
+            f"  Loop-closure pass added {new_lc_links} cross-leg link(s) "
+            f"(avg delta={avg_delta2:.4f})"
+        )
+    else:
+        print("  Loop-closure pass: 0 additional cross-leg links needed.")
 
     # --- GPS FALLBACK RE-ALIGNMENT ---
     print("Attempting re-alignment of GPS fallback images...")
@@ -531,11 +731,9 @@ def stitch_geolocated_images(images: List[np.ndarray],
             good = []
             use_akaze = False
             if des_s_new is not None and des_s_ref is not None:
-                matches = bf_l2.knnMatch(des_s_new, des_s_ref, k=2)
-                good = [m for m, n in matches if m.distance < RATIO_TEST * n.distance]
+                good = _knn_good_matches(sift_matcher, des_s_new, des_s_ref, RATIO_TEST, is_float=True)
             if len(good) < MIN_LOCAL_INLIERS and des_a_new is not None and des_a_ref is not None:
-                matches = bf_ham.knnMatch(des_a_new, des_a_ref, k=2)
-                good = [m for m, n in matches if m.distance < AKAZE_RATIO_TEST * n.distance]
+                good = _knn_good_matches(bf_ham, des_a_new, des_a_ref, AKAZE_RATIO_TEST, is_float=False)
                 use_akaze = True
             if len(good) < MIN_LOCAL_INLIERS:
                 continue
@@ -572,7 +770,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
 
     # --- BRIDGE MATCHING ---
     # Build full connectivity graph: SIFT links + GPS re-alignment links
-    all_edges = [(i, j) for (i, j, _) in placement_links] + realignment_edges
+    all_edges = [(i, j) for (i, j, _, _) in placement_links] + realignment_edges
     adj = {i: set() for i in placed_indices}
     for a, b in all_edges:
         if a in adj and b in adj:
@@ -642,11 +840,9 @@ def stitch_geolocated_images(images: List[np.ndarray],
                 good = []
                 use_akaze = False
                 if des_s_a is not None and des_s_b is not None:
-                    matches = bf_l2.knnMatch(des_s_b, des_s_a, k=2)
-                    good = [m for m, n in matches if m.distance < RATIO_TEST * n.distance]
+                    good = _knn_good_matches(sift_matcher, des_s_b, des_s_a, RATIO_TEST, is_float=True)
                 if len(good) < BRIDGE_MIN_INLIERS and des_a_a is not None and des_a_b is not None:
-                    matches = bf_ham.knnMatch(des_a_b, des_a_a, k=2)
-                    good = [m for m, n in matches if m.distance < AKAZE_RATIO_TEST * n.distance]
+                    good = _knn_good_matches(bf_ham, des_a_b, des_a_a, AKAZE_RATIO_TEST, is_float=False)
                     use_akaze = True
                 if len(good) < BRIDGE_MIN_INLIERS:
                     if des_s_a is None or des_s_b is None:
@@ -756,7 +952,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
             avg_scale = (np.linalg.norm(lin[:, 0]) + np.linalg.norm(lin[:, 1])) / 2.0
             ortho_err = np.linalg.norm(lin.T.dot(lin) - np.eye(2) * avg_scale ** 2)
             if rot_deg > ROT_DELETE_DEG or ortho_err > 0.6:
-                print(f"  Removing oblique GPS fallback {idx} (rot={rot_deg:.1f}°)")
+                print(f"  Removing oblique GPS fallback {idx} (rot={rot_deg:.1f} deg)")
                 placed_indices.remove(idx)
                 placed_info.pop(idx, None)
         except Exception:
@@ -850,10 +1046,10 @@ def compute_seam_ssim(images, placed_indices, placed_info, positions, sample_pai
     if results:
         results.sort()
         mean_ssim = sum(r[0] for r in results) / len(results)
-        print(f"[SSIM] Checked {len(results)} pairs — mean={mean_ssim:.3f}")
-        print(f"[SSIM] Worst 5 pairs:")
+        print(f"[SSIM] Checked {len(results)} pairs -- mean={mean_ssim:.3f}")
+        print("[SSIM] Worst 5 pairs:")
         for ssim_val, i, j in results[:5]:
-            print(f"  imgs {i}↔{j}: SSIM={ssim_val:.3f}")
+            print(f"  imgs {i}<->{j}: SSIM={ssim_val:.3f}")
 
 
 def _compute_canvas_transform(images, placed_indices, placed_info):

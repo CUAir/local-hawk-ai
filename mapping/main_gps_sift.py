@@ -17,6 +17,7 @@ import argparse
 import csv
 import hashlib
 import logging
+import math
 import os
 import re
 import sys
@@ -30,10 +31,28 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-# Keep OpenMP behavior consistent on macOS.
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-cv2.setNumThreads(1)
+
+def _configure_opencv_threads() -> int:
+    """Use 1 thread on macOS (OpenMP safety) and up to 4 threads on Windows/Linux."""
+    env_threads = os.environ.get("OPENCV_NUM_THREADS") or os.environ.get("STITCHER_CV_THREADS")
+    if env_threads:
+        try:
+            n = max(1, int(env_threads))
+            cv2.setNumThreads(n)
+            return n
+        except ValueError:
+            pass
+    if sys.platform == "darwin":
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        cv2.setNumThreads(1)
+        return 1
+    n = max(1, min(4, os.cpu_count() or 4))
+    cv2.setNumThreads(n)
+    return n
+
+
+_configure_opencv_threads()
 cv2.ocl.setUseOpenCL(False)
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -41,11 +60,67 @@ sys.path.insert(0, str(Path(__file__).parent))
 from stitcher import stitch_geolocated_images
 from dji_dataextraction import process_folder as dji_process_folder, write_metadata_to_csv
 
-REFERENCE_ALTITUDE = 100.0  # meters — altitude-normalization baseline
+REFERENCE_ALTITUDE = 100.0  # meters -- altitude-normalization baseline
 CSV_MIN_ALTITUDE_FT = 75.0
 PROCESSED_IMAGE_MAX_DIM = 1200
 PREPROCESS_MAX_WORKERS = max(1, min(8, os.cpu_count() or 4))
-CAMERA_HFOV_DEG = 76.0
+CAMERA_HFOV_DEG = 86.0
+DEFAULT_GIMBAL_MODE = "nadir"
+
+
+def _resolve_hfov_deg(hfov_deg: Optional[float] = None) -> float:
+    """Resolve HFOV: explicit arg > env CAMERA_HFOV_DEG > module CAMERA_HFOV_DEG."""
+    if hfov_deg is not None and np.isfinite(hfov_deg) and 0.0 < float(hfov_deg) < 180.0:
+        return float(hfov_deg)
+    raw = os.environ.get("CAMERA_HFOV_DEG")
+    if raw:
+        try:
+            val = float(raw)
+            if np.isfinite(val) and 0.0 < val < 180.0:
+                return val
+        except ValueError:
+            pass
+    return float(CAMERA_HFOV_DEG)
+
+
+def _resolve_gimbal_mode(gimbal_mode: Optional[str] = None) -> str:
+    mode = (gimbal_mode or os.environ.get("GIMBAL_MODE", DEFAULT_GIMBAL_MODE)).strip().lower()
+    return "fixed" if mode == "fixed" else "nadir"
+
+
+def _project_center_with_attitude(
+    lat: float,
+    lon: float,
+    alt: float,
+    heading_deg: float,
+    pitch_deg: float,
+    roll_deg: float,
+    damping: float = 1.0,
+) -> Tuple[float, float]:
+    """Shift (lat, lon) to the camera's ground look-point for a fixed-mount drone."""
+    if alt <= 0.0 or (abs(pitch_deg) < 1e-6 and abs(roll_deg) < 1e-6):
+        return lat, lon
+    damp = max(0.0, min(1.0, float(damping)))
+    r = math.radians(damp * float(roll_deg))
+    p = math.radians(damp * float(pitch_deg))
+    cr, sr = math.cos(r), math.sin(r)
+    cp, sp = math.cos(p), math.sin(p)
+    # Optical axis in body NED is (0, 0, 1); apply R_y(pitch) @ R_x(roll)
+    y1 = -sr
+    z1 = cr
+    x2 = sp * z1
+    y2 = y1
+    z2 = cp * z1
+    if z2 <= 1e-3:
+        return lat, lon
+    yaw = math.radians(float(heading_deg))
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    north_m = (cy * x2 - sy * y2) * (float(alt) / z2)
+    east_m = (sy * x2 + cy * y2) * (float(alt) / z2)
+    earth_r = 6371000.0
+    dlat = math.degrees(north_m / earth_r)
+    dlon = math.degrees(east_m / (earth_r * max(1e-6, math.cos(math.radians(lat)))))
+    return lat + dlat, lon + dlon
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -56,9 +131,9 @@ def setup_logging(verbose: bool = False) -> None:
     )
 
 
-def _read_csv(csv_path: str) -> Dict[str, Tuple[float, float, float, float]]:
-    """Read metadata CSV → {image_name: (lat, lon, alt, heading_deg)}."""
-    metadata: Dict[str, Tuple[float, float, float, float]] = {}
+def _read_csv(csv_path: str) -> Dict[str, Tuple[float, float, float, float, float, float]]:
+    """Read metadata CSV -> {image_name: (lat, lon, alt, heading_deg, pitch_deg, roll_deg)}."""
+    metadata: Dict[str, Tuple[float, float, float, float, float, float]] = {}
     with open(csv_path, "r") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -67,23 +142,36 @@ def _read_csv(csv_path: str) -> Dict[str, Tuple[float, float, float, float]]:
             lon = float(row["Longitude"])
             alt = float(row["Altitude"])
             heading = float(row["Degrees_Clockwise_from_North"])
-            metadata[name] = (lat, lon, alt, heading)
+            pitch_raw = row.get("Pitch") or row.get("GimbalPitch") or "0.0"
+            roll_raw = row.get("Roll") or row.get("GimbalRoll") or "0.0"
+            try:
+                pitch = float(pitch_raw)
+            except (TypeError, ValueError):
+                pitch = 0.0
+            try:
+                roll = float(roll_raw)
+            except (TypeError, ValueError):
+                roll = 0.0
+            metadata[name] = (lat, lon, alt, heading, pitch, roll)
     return metadata
 
 
 def _filter_valid_metadata(
-    metadata: Dict[str, Tuple[float, float, float, float]],
+    metadata: Dict[str, Tuple[float, float, float, float, float, float]],
     min_altitude_m: float,
     logger: Optional[logging.Logger] = None,
-) -> Dict[str, Tuple[float, float, float, float]]:
+) -> Dict[str, Tuple[float, float, float, float, float, float]]:
     """
     Keep only rows with finite telemetry and altitude above threshold.
     """
-    kept: Dict[str, Tuple[float, float, float, float]] = {}
+    kept: Dict[str, Tuple[float, float, float, float, float, float]] = {}
     dropped_invalid = 0
     dropped_low_alt = 0
 
-    for name, (lat, lon, alt, heading) in metadata.items():
+    for name, row in metadata.items():
+        lat, lon, alt, heading = row[:4]
+        pitch = row[4] if len(row) > 4 else 0.0
+        roll = row[5] if len(row) > 5 else 0.0
         if not (
             np.isfinite(lat)
             and np.isfinite(lon)
@@ -95,7 +183,11 @@ def _filter_valid_metadata(
         if float(alt) < float(min_altitude_m):
             dropped_low_alt += 1
             continue
-        kept[name] = (lat, lon, alt, heading)
+        if not np.isfinite(pitch):
+            pitch = 0.0
+        if not np.isfinite(roll):
+            roll = 0.0
+        kept[name] = (lat, lon, alt, heading, pitch, roll)
 
     if logger is not None:
         logger.info(
@@ -154,19 +246,26 @@ def _resize_image(image: np.ndarray, altitude: float) -> np.ndarray:
     return cv2.resize(image, None, fx=factor, fy=factor, interpolation=interpolation)
 
 
-def _estimate_ppm(image: np.ndarray, altitude: float) -> Optional[float]:
-    """Estimate pixels-per-meter after preprocessing for GPS sanity checks."""
+def _estimate_ppm(
+    image: np.ndarray,
+    altitude: float,
+    hfov_deg: Optional[float] = None,
+    pre_rot_width: Optional[int] = None,
+) -> Optional[float]:
+    """Estimate pixels-per-meter using pre-rotation image width and horizontal FOV."""
     if altitude is None or not np.isfinite(altitude) or altitude <= 0:
         return None
-    ground_width_m = 2.0 * float(altitude) * np.tan(np.radians(CAMERA_HFOV_DEG / 2.0))
+    eff_hfov = _resolve_hfov_deg(hfov_deg)
+    ground_width_m = 2.0 * float(altitude) * np.tan(np.radians(eff_hfov / 2.0))
     if not np.isfinite(ground_width_m) or ground_width_m <= 0:
         return None
-    return float(max(image.shape[:2]) / ground_width_m)
+    width_px = float(pre_rot_width) if pre_rot_width is not None else float(image.shape[1])
+    return float(width_px / ground_width_m)
 
 
 def _normalize_image(image: np.ndarray) -> np.ndarray:
     """CLAHE on L channel (LAB) for visual brightness normalization before blending.
-    _extract_one applies a separate CLAHE on grayscale for feature detection — no conflict."""
+    _extract_one applies a separate CLAHE on grayscale for feature detection -- no conflict."""
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=6, tileGridSize=(4, 4))
@@ -176,18 +275,26 @@ def _normalize_image(image: np.ndarray) -> np.ndarray:
 
 
 def _preprocess_one(
-    args: Tuple[str, str, float, float, float, float]
+    args: Tuple[str, str, float, float, float, float, float, float, float, str, float]
 ) -> Tuple[str, Optional[np.ndarray], Optional[Tuple[float, float]], Optional[float], Optional[str]]:
-    """Load + preprocess a single image; worker-safe for process pools."""
-    name, image_path, lat, lon, alt, heading = args
+    """Load + preprocess a single image; worker-safe for process/thread pools."""
+    name, image_path, lat, lon, alt, heading, pitch, roll, hfov_deg, gimbal_mode, damping = args
     img = cv2.imread(image_path)
     if img is None:
         return name, None, None, None, "read_failed"
     try:
         img = _normalize_image(img)
         img = _resize_image(img, alt)
+        # Measure PPM from pre-rotation horizontal width so diagonal headings
+        # don't inflate PPM via padded black rotation corners.
+        pre_rot_width = img.shape[1]
+        ppm_val = _estimate_ppm(img, alt, hfov_deg=hfov_deg, pre_rot_width=pre_rot_width)
         img = _rotate_image(img, heading)
-        return name, img, (lat, lon), _estimate_ppm(img, alt), None
+        if gimbal_mode == "fixed":
+            lat, lon = _project_center_with_attitude(
+                lat, lon, alt, heading, pitch, roll, damping=damping
+            )
+        return name, img, (lat, lon), ppm_val, None
     except Exception as exc:
         return name, None, None, None, f"preprocess_failed: {exc}"
 
@@ -198,9 +305,9 @@ class GpsSiftPipeline:
 
     Stages:
     1. Load images and CSV metadata (auto-extract from DJI XMP if CSV absent)
-    2. Pre-process: normalize (CLAHE) → resize (altitude) → rotate (north-up)
-    3. Stitch: GPS-guided SIFT matching + global refinement + Voronoi seams +
-               Laplacian pyramid blend
+    2. Pre-process: normalize (CLAHE) -> resize (altitude) -> rotate (north-up)
+    3. Stitch: GPS-guided SIFT matching + global pose-graph refinement +
+               Voronoi seams + Laplacian pyramid blend
     4. Save timestamped output
     """
 
@@ -213,11 +320,17 @@ class GpsSiftPipeline:
         verbose: bool = False,
         min_altitude: Optional[float] = None,
         require_telemetry: bool = True,
+        hfov_deg: Optional[float] = None,
+        gimbal_mode: Optional[str] = None,
+        attitude_damping: float = 1.0,
     ):
         self.output_dir = Path(output_dir) if output_dir else None
         self.test_type = test_type
         self.min_altitude = min_altitude
         self.require_telemetry = require_telemetry
+        self.hfov_deg = hfov_deg
+        self.gimbal_mode = gimbal_mode
+        self.attitude_damping = float(attitude_damping)
         self.logger = logging.getLogger(self.__class__.__name__)
 
     def run(self, image_folder: str, csv_path: Optional[str] = None,
@@ -308,13 +421,22 @@ class GpsSiftPipeline:
         coordinates: List[Tuple[float, float]] = []
         skipped = 0
 
+        eff_hfov = _resolve_hfov_deg(self.hfov_deg)
+        eff_gimbal = _resolve_gimbal_mode(self.gimbal_mode)
+        self.logger.info(
+            "Pipeline config: hfov=%.1f deg, gimbal=%s (damping=%.2f)",
+            eff_hfov,
+            eff_gimbal,
+            self.attitude_damping,
+        )
+
         # Preserve CSV order so image 0, GPS reference, and placement sequence
         # are deterministic across platforms and runs.
         image_files = [
             name for name in metadata
             if Path(name).suffix.lower() in self.IMAGE_EXTENSIONS
         ]
-        preprocess_jobs: List[Tuple[str, str, float, float, float, float]] = []
+        preprocess_jobs = []
         for name in image_files:
             if name not in metadata:
                 skipped += 1
@@ -323,18 +445,22 @@ class GpsSiftPipeline:
             if not path.exists():
                 skipped += 1
                 continue
-            lat, lon, alt, heading = metadata[name]
-            preprocess_jobs.append((name, str(path), lat, lon, alt, heading))
+            lat, lon, alt, heading, pitch, roll = metadata[name]
+            preprocess_jobs.append((
+                name, str(path), lat, lon, alt, heading, pitch, roll,
+                eff_hfov, eff_gimbal, self.attitude_damping,
+            ))
 
         if not preprocess_jobs:
             raise ValueError("No valid images found with matching metadata")
 
-        # Multiprocessing speeds up heavy per-image preprocessing for batch CLI runs.
-        # For server-triggered mapping (runs in a background thread), stay on threads
-        # to avoid macOS multiprocessing issues when forking from non-main threads.
+        # Multiprocessing speeds up heavy per-image preprocessing for batch CLI runs
+        # on Unix. On Windows (spawn) and background server threads (macOS fork),
+        # stay on ThreadPoolExecutor (OpenCV releases the GIL during image ops).
         use_process_pool = (
             len(preprocess_jobs) >= 8
             and threading.current_thread() is threading.main_thread()
+            and sys.platform != "win32"
         )
         if use_process_pool:
             executor_cls = ProcessPoolExecutor
@@ -342,7 +468,7 @@ class GpsSiftPipeline:
             mode = "multiprocessing"
         else:
             executor_cls = ThreadPoolExecutor
-            workers = min(4, len(preprocess_jobs))
+            workers = min(PREPROCESS_MAX_WORKERS, len(preprocess_jobs))
             mode = "threaded"
 
         self.logger.info(
@@ -415,7 +541,7 @@ class GpsSiftPipeline:
             out_path = str(test_output_dir / filename)
 
         cv2.imwrite(out_path, canvas, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        self.logger.info("Saved → %s  (total %.1fs)", out_path, time.time() - t0)
+        self.logger.info("Saved -> %s  (total %.1fs)", out_path, time.time() - t0)
         return out_path
 
 
@@ -455,6 +581,26 @@ def main() -> None:
         help="Same as --min-altitude but specified in feet. Overrides --min-altitude.",
     )
     parser.add_argument(
+        "--hfov",
+        type=float,
+        default=None,
+        help="Camera horizontal field of view in degrees (overrides CAMERA_HFOV_DEG env/default). "
+             "Examples: 86 for HERO11 Linear 1x, 61 for Wide 2x, 46 for Linear 2x.",
+    )
+    parser.add_argument(
+        "--gimbal",
+        choices=("nadir", "fixed"),
+        default=None,
+        help="Gimbal compensation mode: 'nadir' (main aircraft nadir gimbal, default) or "
+             "'fixed' (apply 3D pitch/roll from CSV Pitch/Roll columns for gimbal-less Matrice).",
+    )
+    parser.add_argument(
+        "--attitude-damping",
+        type=float,
+        default=1.0,
+        help="Pitch/roll damping factor in [0, 1] when --gimbal=fixed.",
+    )
+    parser.add_argument(
         "--allow-missing-telemetry",
         dest="require_telemetry",
         action="store_false",
@@ -476,6 +622,9 @@ def main() -> None:
         verbose=args.verbose,
         min_altitude=min_altitude_m,
         require_telemetry=args.require_telemetry,
+        hfov_deg=args.hfov,
+        gimbal_mode=args.gimbal,
+        attitude_damping=args.attitude_damping,
     )
     out_path = pipeline.run(args.image_folder, args.csv)
     print(f"Output: {out_path}")

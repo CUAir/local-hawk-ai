@@ -97,6 +97,9 @@ def _compute_target_geolocation(assignment: dict, bbox: list, image_path) -> tup
         lon = gps.get('longitude')
         alt = tel.get('altitude')
         heading = tel.get('planeYaw') or tel.get('yaw') or 0.0
+        gim = tel.get('gimOrt') or {}
+        pitch = gim.get('pitch') if isinstance(gim, dict) else 0.0
+        roll = gim.get('roll') if isinstance(gim, dict) else 0.0
         if lat is None or lon is None or alt is None:
             return None, None
         # Load image and compute geotag
@@ -104,7 +107,9 @@ def _compute_target_geolocation(assignment: dict, bbox: list, image_path) -> tup
             b64 = base64.b64encode(f.read()).decode('utf-8')
         meta = ImageMeta(
             location=GeoLocation(lat=float(lat), lon=float(lon), alt=float(alt)),
-            heading=float(heading)
+            heading=float(heading),
+            gimbal_pitch=float(pitch or 0.0),
+            gimbal_roll=float(roll or 0.0),
         )
         source = Base64Image(id=0, base64_image=b64, meta=meta)
         candidate = CandidateImage(bbox=bbox, score=0, source=source, label=LabelTypes.UNKNOWN)
@@ -200,7 +205,8 @@ def _reset_session() -> None:
     (MAPPING_SESSION_DIR / "images").mkdir(parents=True, exist_ok=True)
     with open(MAPPING_CSV_PATH, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=[
-            "Image", "Latitude", "Longitude", "Altitude", "Degrees_Clockwise_from_North"
+            "Image", "Latitude", "Longitude", "Altitude",
+            "Degrees_Clockwise_from_North", "Pitch", "Roll",
         ])
         writer.writeheader()
 
@@ -236,9 +242,14 @@ def _save_image_for_mapping_local(image: Image.Image, metadata: dict) -> bool:
         img_filename = f"{image_id}.jpg"
         img_path = MAPPING_SESSION_DIR / "images" / img_filename
         image.save(str(img_path), format="JPEG")
+        tel = (metadata or {}).get("telemetry") or {}
+        gim = tel.get("gimOrt") or {}
+        pitch = float(gim.get("pitch") or 0.0) if isinstance(gim, dict) else 0.0
+        roll = float(gim.get("roll") or 0.0) if isinstance(gim, dict) else 0.0
         with open(MAPPING_CSV_PATH, "a", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=[
-                "Image", "Latitude", "Longitude", "Altitude", "Degrees_Clockwise_from_North"
+                "Image", "Latitude", "Longitude", "Altitude",
+                "Degrees_Clockwise_from_North", "Pitch", "Roll",
             ])
             writer.writerow({
                 "Image": img_filename,
@@ -246,6 +257,8 @@ def _save_image_for_mapping_local(image: Image.Image, metadata: dict) -> bool:
                 "Longitude": lon,
                 "Altitude": alt,
                 "Degrees_Clockwise_from_North": yaw,
+                "Pitch": pitch,
+                "Roll": roll,
             })
         print(f"[mapping] Saved {img_filename} to session")
         return True
@@ -616,9 +629,20 @@ class VisionClient:
                 lon = gps.get('longitude') or tel.get('longitude') or tel.get('lon')
                 alt = tel.get('altitude') or gps.get('altitude') or tel.get('alt')
                 heading = tel.get('yaw') or tel.get('planeYaw') or 0.0
+                gim = tel.get('gimOrt') or {}
+                pitch = float(gim.get('pitch') or 0.0) if isinstance(gim, dict) else 0.0
+                roll = float(gim.get('roll') or 0.0) if isinstance(gim, dict) else 0.0
+            else:
+                pitch = 0.0
+                roll = 0.0
             if lat is not None and lon is not None:
                 agl, alt_substituted = _resolve_agl(alt)
-                meta = ImageMeta(location=GeoLocation(lat=float(lat), lon=float(lon), alt=agl), heading=float(heading))
+                meta = ImageMeta(
+                    location=GeoLocation(lat=float(lat), lon=float(lon), alt=agl),
+                    heading=float(heading),
+                    gimbal_pitch=pitch,
+                    gimbal_roll=roll,
+                )
         except Exception:
             meta = None
             alt_substituted = False
