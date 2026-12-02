@@ -88,6 +88,20 @@ def _resolve_gimbal_mode(gimbal_mode: Optional[str] = None) -> str:
     return "fixed" if mode == "fixed" else "nadir"
 
 
+def _resolve_attitude_damping(damping: Optional[float] = None) -> float:
+    if damping is not None and np.isfinite(damping):
+        return max(0.0, min(1.0, float(damping)))
+    raw = os.environ.get("GIMBAL_ATTITUDE_DAMPING")
+    if raw:
+        try:
+            val = float(raw)
+            if np.isfinite(val):
+                return max(0.0, min(1.0, val))
+        except ValueError:
+            pass
+    return 1.0
+
+
 def _project_center_with_attitude(
     lat: float,
     lon: float,
@@ -322,7 +336,7 @@ class GpsSiftPipeline:
         require_telemetry: bool = True,
         hfov_deg: Optional[float] = None,
         gimbal_mode: Optional[str] = None,
-        attitude_damping: float = 1.0,
+        attitude_damping: Optional[float] = None,
     ):
         self.output_dir = Path(output_dir) if output_dir else None
         self.test_type = test_type
@@ -330,7 +344,7 @@ class GpsSiftPipeline:
         self.require_telemetry = require_telemetry
         self.hfov_deg = hfov_deg
         self.gimbal_mode = gimbal_mode
-        self.attitude_damping = float(attitude_damping)
+        self.attitude_damping = attitude_damping
         self.logger = logging.getLogger(self.__class__.__name__)
 
     def run(self, image_folder: str, csv_path: Optional[str] = None,
@@ -423,11 +437,12 @@ class GpsSiftPipeline:
 
         eff_hfov = _resolve_hfov_deg(self.hfov_deg)
         eff_gimbal = _resolve_gimbal_mode(self.gimbal_mode)
+        eff_damping = _resolve_attitude_damping(self.attitude_damping)
         self.logger.info(
             "Pipeline config: hfov=%.1f deg, gimbal=%s (damping=%.2f)",
             eff_hfov,
             eff_gimbal,
-            self.attitude_damping,
+            eff_damping,
         )
 
         # Preserve CSV order so image 0, GPS reference, and placement sequence
@@ -448,19 +463,20 @@ class GpsSiftPipeline:
             lat, lon, alt, heading, pitch, roll = metadata[name]
             preprocess_jobs.append((
                 name, str(path), lat, lon, alt, heading, pitch, roll,
-                eff_hfov, eff_gimbal, self.attitude_damping,
+                eff_hfov, eff_gimbal, eff_damping,
             ))
 
         if not preprocess_jobs:
             raise ValueError("No valid images found with matching metadata")
 
-        # Multiprocessing speeds up heavy per-image preprocessing for batch CLI runs
-        # on Unix. On Windows (spawn) and background server threads (macOS fork),
-        # stay on ThreadPoolExecutor (OpenCV releases the GIL during image ops).
+        # Use ThreadPoolExecutor on Windows and macOS (both default to 'spawn', where
+        # re-importing cv2 per worker is slow and OpenMP/fork can conflict with PyTorch).
+        # OpenCV releases the GIL during imread/CLAHE/resize/warpAffine, so threads
+        # parallelize cleanly across CPU cores.
         use_process_pool = (
             len(preprocess_jobs) >= 8
             and threading.current_thread() is threading.main_thread()
-            and sys.platform != "win32"
+            and sys.platform not in ("win32", "darwin")
         )
         if use_process_pool:
             executor_cls = ProcessPoolExecutor

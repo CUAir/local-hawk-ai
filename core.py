@@ -1569,8 +1569,24 @@ if __name__ == "__main__":
                         default=str(Path(__file__).resolve().parent.parent / 'gs-backend' / 'logs' / 'server.log'),
                         help="Path to gs-backend's logs/server.log for the log panel "
                              "(default: sibling gs-backend checkout)")
+    parser.add_argument('--hfov', type=float, default=None,
+                        help="Camera horizontal FOV in degrees for geotagging & mapping "
+                             "(sets CAMERA_HFOV_DEG; e.g. 86 for HERO11 Linear 1x, 61 for Wide 2x, 46 for Linear 2x)")
+    parser.add_argument('--gimbal', choices=('nadir', 'fixed'), default=None,
+                        help="Gimbal mode for geotagging & mapping (sets GIMBAL_MODE): "
+                             "'nadir' for main aircraft gimbal (default), 'fixed' for gimbal-less Matrice")
+    parser.add_argument('--attitude-damping', type=float, default=None,
+                        help="Optional pitch/roll damping factor in [0, 1] when --gimbal=fixed "
+                             "(sets GIMBAL_ATTITUDE_DAMPING)")
 
     args = parser.parse_args()
+
+    if args.hfov is not None:
+        os.environ['CAMERA_HFOV_DEG'] = str(args.hfov)
+    if args.gimbal is not None:
+        os.environ['GIMBAL_MODE'] = args.gimbal
+    if args.attitude_damping is not None:
+        os.environ['GIMBAL_ATTITUDE_DAMPING'] = str(args.attitude_damping)
 
     if args.local:
         gs_ip_address = "127.0.0.1:9000"

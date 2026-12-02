@@ -51,7 +51,7 @@ MIN_PLACEMENT_INLIERS = 25        # Minimum RANSAC inliers for passes 2+ (lenien
 MIN_PLACEMENT_INLIERS_PASS1 = 50  # Stricter floor for pass 1 (sparse anchor graph = higher bad-seed risk)
 LOOP_CLOSURE_MIN_INLIERS = 40     # Minimum RANSAC inliers for cross-leg loop-closure links
 LOOP_CLOSURE_MAX_NEIGHBORS = 3    # Max unlinked spatial neighbors checked per image
-GPS_REFINE_WEIGHT = 0.6           # Soft GPS anchor weight in global similarity pose-graph solve
+GPS_REFINE_WEIGHT = float(os.environ.get("STITCHER_GPS_WEIGHT", "0.6"))  # Soft GPS anchor weight in global solve
 ROT_PRIOR_WEIGHT_FRAC = 0.25      # Soft unit-scale / north-up prior weight fraction of image size
 
 PREVIEW_EVERY = 25
@@ -60,7 +60,7 @@ REFINE_STEP = 0.3         # Larger step works now that initial poses are similar
 REFINE_EARLY_STOP = 1e-5
 LAPLACIAN_LEVELS = 5
 BLEND_MEM_BUDGET = 2.0 * 1024 ** 3   # 2 GB cap for float32 Laplacian accumulator
-NUM_WORKERS = 4           # Parallel workers for feature extraction and warping
+NUM_WORKERS = max(1, int(os.environ.get("STITCHER_WORKERS", str(min(4, os.cpu_count() or 4)))))  # Parallel workers
 GAIN_COMPENSATION = True  # Normalize per-image brightness before blending
 GAIN_CLIP = (0.7, 1.4)    # Clamp gain to avoid over-correction on outlier exposures
 GAIN_SCALE = 0.25         # Downsample factor for gain compensator feed
