@@ -162,6 +162,23 @@ class TestGeotaggingAndMappingFixes(unittest.TestCase):
         # Soft GPS anchor alone halves open-chain drift without distorting local SIFT seams
         self.assertLess(err_after, err_before * 0.55)
 
+    def test_cropped_laplacian_blend_produces_valid_seamless_canvas(self):
+        # Non-multiple-of-16 overlapping tiles to test edge clamping & alignment
+        rng = np.random.default_rng(42)
+        base = rng.integers(60, 180, size=(205, 311, 3), dtype=np.uint8)
+        im1 = base[:, :210].copy()
+        im2 = base[:, 100:].copy()
+        placed_indices = [0, 1]
+        placed_info = {
+            0: {"H": np.eye(3, dtype=np.float64)},
+            1: {"H": np.array([[1.0, 0.0, 100.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)},
+        }
+        canvas = stitcher._assemble_blended_map([im1, im2], placed_indices, placed_info)
+        self.assertEqual(canvas.shape[:2], (205, 311))
+        # Seam region should match the original smooth texture closely
+        diff = float(np.mean(np.abs(canvas[20:-20, 20:-20].astype(np.float32) - base[20:-20, 20:-20].astype(np.float32))))
+        self.assertLess(diff, 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()

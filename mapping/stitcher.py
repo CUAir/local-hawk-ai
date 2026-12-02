@@ -33,9 +33,10 @@ MAX_CANVAS_DIM = 10000
 NEIGHBOR_RADIUS_M = 150.0
 MAX_ANCHORS = 8
 MAX_LINKS_PER_IMAGE = 4   # Keep up to 4 valid anchors per image for loop closure
+EARLY_EXIT_INLIERS = 200  # Stop checking more anchors once MAX_LINKS_PER_IMAGE strong links are found
 RATIO_TEST = 0.75         # Lowe's recommended threshold; tighter reduces false matches in repetitive terrain
 RANSAC_REPROJ = 6.0
-SIFT_FEATURES = 6000
+SIFT_FEATURES = 3000
 SIFT_CONTRAST = 0.005
 CLAHE_CLIP = 2.0
 CLAHE_TILE = 8
@@ -49,7 +50,7 @@ GPS_ABS_MAX_M = 22.0              # GPS absolute position tolerance; beyond this
 GPS_ABS_CORRECT_MIN_INLIERS = 30  # If inliers >= this and GPS abs fails, shift chain to GPS position instead of rejecting
 MIN_PLACEMENT_INLIERS = 25        # Minimum RANSAC inliers for passes 2+ (lenient for harder datasets)
 MIN_PLACEMENT_INLIERS_PASS1 = 50  # Stricter floor for pass 1 (sparse anchor graph = higher bad-seed risk)
-LOOP_CLOSURE_MIN_INLIERS = 40     # Minimum RANSAC inliers for cross-leg loop-closure links
+LOOP_CLOSURE_MIN_INLIERS = 60     # Minimum RANSAC inliers for cross-leg loop-closure links
 LOOP_CLOSURE_MAX_NEIGHBORS = 3    # Max unlinked spatial neighbors checked per image
 GPS_REFINE_WEIGHT = float(os.environ.get("STITCHER_GPS_WEIGHT", "0.6"))  # Soft GPS anchor weight in global solve
 ROT_PRIOR_WEIGHT_FRAC = 0.25      # Soft unit-scale / north-up prior weight fraction of image size
@@ -60,7 +61,7 @@ REFINE_STEP = 0.3         # Larger step works now that initial poses are similar
 REFINE_EARLY_STOP = 1e-5
 LAPLACIAN_LEVELS = 5
 BLEND_MEM_BUDGET = 2.0 * 1024 ** 3   # 2 GB cap for float32 Laplacian accumulator
-NUM_WORKERS = max(1, int(os.environ.get("STITCHER_WORKERS", str(min(4, os.cpu_count() or 4)))))  # Parallel workers
+NUM_WORKERS = max(1, int(os.environ.get("STITCHER_WORKERS", str(min(8, os.cpu_count() or 4)))))  # Parallel workers
 GAIN_COMPENSATION = True  # Normalize per-image brightness before blending
 GAIN_CLIP = (0.7, 1.4)    # Clamp gain to avoid over-correction on outlier exposures
 GAIN_SCALE = 0.25         # Downsample factor for gain compensator feed
@@ -189,7 +190,7 @@ def _make_akaze():
 def _make_sift_matcher():
     """Fast FLANN KD-Tree matcher for float32 SIFT descriptors (falls back to BF)."""
     try:
-        return cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=50))
+        return cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=32))
     except Exception:
         return cv2.BFMatcher(cv2.NORM_L2)
 
@@ -325,10 +326,12 @@ def _refine_poses_global(
         k = idx_to_k[idx]
         a, b, tx, ty = sol[4 * k : 4 * k + 4]
         scale = math.hypot(a, b)
-        if not (np.isfinite(scale) and 0.45 <= scale <= 2.2 and np.isfinite(tx) and np.isfinite(ty)):
+        if not (np.isfinite(scale) and 0.35 <= scale <= 2.8 and np.isfinite(tx) and np.isfinite(ty)):
+            print(f"  [refine] skipped global update (img {idx} out-of-range scale={scale:.3f})")
             return 0.0
         H_new = np.array([[a, -b, tx], [b, a, ty], [0.0, 0.0, 1.0]], dtype=np.float64)
         if not _valid_H(H_new):
+            print(f"  [refine] skipped global update (img {idx} degenerate H)")
             return 0.0
         candidate_Hs[idx] = H_new
 
@@ -339,19 +342,40 @@ def _refine_poses_global(
     return float(np.mean(deltas)) if deltas else 0.0
 
 
-def _extract_one(args):
-    """Extract SIFT(primary) + AKAZE(fallback) features for one image."""
+def _extract_sift_one(args):
+    """Extract SIFT features (plus cached enhanced grayscale) for one image.
+    AKAZE is computed lazily only if SIFT fails to link an image."""
     i, img = args
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
     clahe = cv2.createCLAHE(clipLimit=CLAHE_CLIP, tileGridSize=(CLAHE_TILE, CLAHE_TILE))
     enhanced = clahe.apply(gray)
     sift = cv2.SIFT_create(nfeatures=SIFT_FEATURES, contrastThreshold=SIFT_CONTRAST)
     kp_s, des_s = sift.detectAndCompute(enhanced, None)
+    if des_s is not None:
+        des_s = np.ascontiguousarray(des_s, dtype=np.float32)
+    return i, [kp_s, des_s, None, None, False, enhanced]
+
+
+def _ensure_akaze(feat_entry):
+    """Lazily compute AKAZE features for an image only when SIFT fallback is needed."""
+    if feat_entry[4]:
+        return feat_entry[2], feat_entry[3]
     akaze = _make_akaze()
     if akaze is None:
-        return i, (kp_s, des_s, None, None)
-    kp_a, des_a = akaze.detectAndCompute(enhanced, None)
-    return i, (kp_s, des_s, kp_a, des_a)
+        feat_entry[4] = True
+        return None, None
+    kp_a, des_a = akaze.detectAndCompute(feat_entry[5], None)
+    feat_entry[2] = kp_a
+    feat_entry[3] = des_a
+    feat_entry[4] = True
+    return kp_a, des_a
+
+
+def _extract_one(args):
+    """Backward-compatible wrapper returning (i, (kp_s, des_s, kp_a, des_a))."""
+    i, entry = _extract_sift_one(args)
+    kp_a, des_a = _ensure_akaze(entry)
+    return i, (entry[0], entry[1], kp_a, des_a)
 
 
 # ---------------------------------------------------------------------------
@@ -412,19 +436,24 @@ def stitch_geolocated_images(images: List[np.ndarray],
         lr, lor = _map_radians(lat), _map_radians(lon)
         positions.append(((lor - lon0) * R * np.cos(lat0), (lr - lat0) * R))
 
+    # Dynamic neighbor search radius: ~2.2x typical image ground width, bounded in [60m, NEIGHBOR_RADIUS_M]
+    median_max_dim = float(np.median([max(im.shape[:2]) for im in images]))
+    footprint_m = median_max_dim / max(PPM, 1e-3)
+    neighbor_radius_m = min(NEIGHBOR_RADIUS_M, max(60.0, 2.2 * footprint_m))
+
     placed_info: Dict = {0: {"H": np.eye(3, dtype=np.float64), "pos": positions[0]}}
     placed_indices = [0]
-    cell_size = NEIGHBOR_RADIUS_M
+    cell_size = neighbor_radius_m
     placed_grid: Dict[Tuple[int, int], List[int]] = {}
     _grid_add(placed_grid, 0, positions[0], cell_size)
 
-    # --- PARALLEL feature extraction ---
-    print(f"Pre-computing features (SIFT primary + AKAZE fallback, {NUM_WORKERS} workers)...")
+    # --- PARALLEL feature extraction (SIFT only; AKAZE computed lazily on demand) ---
+    print(f"Pre-computing SIFT features ({NUM_WORKERS} workers, nfeatures={SIFT_FEATURES}, lazy AKAZE, radius={neighbor_radius_m:.0f}m)...")
     _report("features", 0, num_images)
     img_features = [None] * num_images
     extracted = 0
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        for i, feat in executor.map(_extract_one, enumerate(images)):
+        for i, feat in executor.map(_extract_sift_one, enumerate(images)):
             img_features[i] = feat
             extracted += 1
             _report("features", extracted, num_images)
@@ -432,8 +461,23 @@ def stitch_geolocated_images(images: List[np.ndarray],
                 print(f"  Extracted {i+1}/{num_images}")
     _report("placing", len(placed_indices), num_images)
 
-    sift_matcher = _make_sift_matcher()
-    bf_ham = cv2.BFMatcher(cv2.NORM_HAMMING)
+    import threading as _threading
+    _tls = _threading.local()
+
+    def _thread_sift_matcher():
+        m = getattr(_tls, "sift_matcher", None)
+        if m is None:
+            m = _make_sift_matcher()
+            _tls.sift_matcher = m
+        return m
+
+    def _thread_ham_matcher():
+        m = getattr(_tls, "ham_matcher", None)
+        if m is None:
+            m = cv2.BFMatcher(cv2.NORM_HAMMING)
+            _tls.ham_matcher = m
+        return m
+
     unplaced = set(range(1, num_images))
     pass_num = 1
     # Collect (i, anchor, H_i_to_anchor, inliers) from successful placements & loop closures
@@ -476,7 +520,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
         inliers = int(mask.sum())
         if inliers < max(pass_min, match_threshold // 2):
             return None
-        H_rel = np.vstack([M_sim, [0, 0, 1]])  # 2×3 → 3×3, no projective row
+        H_rel = np.vstack([M_sim, [0, 0, 1]])  # 2x3 -> 3x3, no projective row
 
         area_ratio = _homography_area_ratio(H_rel, w_n, h_n)
         if area_ratio < 0.3 or area_ratio > 3.0:
@@ -521,7 +565,7 @@ def stitch_geolocated_images(images: List[np.ndarray],
         gps_abs_dev_m = np.linalg.norm(actual_c - gps_c) / PPM
         if gps_abs_dev_m > GPS_ABS_MAX_M:
             if inliers < GPS_ABS_CORRECT_MIN_INLIERS:
-                return None  # Too few inliers to trust rotation/scale — reject
+                return None  # Too few inliers to trust rotation/scale -- reject
             corr = gps_c - actual_c
             T_corr = np.eye(3, dtype=np.float64)
             T_corr[0, 2] = corr[0]
@@ -530,397 +574,472 @@ def stitch_geolocated_images(images: List[np.ndarray],
 
         return H_cand_norm, H_rel, inliers
 
-    while unplaced:
-        print(f"--- Pass {pass_num} (unplaced: {len(unplaced)}) ---")
-        placed_in_pass = 0
+    match_pool = ThreadPoolExecutor(max_workers=NUM_WORKERS)
+    try:
+        while unplaced:
+            print(f"--- Pass {pass_num} (unplaced: {len(unplaced)}) ---")
+            placed_in_pass = 0
 
-        for i in sorted(unplaced):
-            img_to_add = images[i]
-            kp_s_new, des_s_new, kp_a_new, des_a_new = img_features[i]
-            h_n, w_n = img_to_add.shape[:2]
+            for i in sorted(unplaced):
+                img_to_add = images[i]
+                feat_i = img_features[i]
+                kp_s_new, des_s_new = feat_i[0], feat_i[1]
+                h_n, w_n = img_to_add.shape[:2]
 
-            # GPS fallback for feature-poor images
-            sift_poor = (des_s_new is None or len(kp_s_new) < max(4, match_threshold // 2))
-            akaze_poor = (des_a_new is None or len(kp_a_new) < max(4, match_threshold // 2))
-            if sift_poor and akaze_poor:
-                print(f"  Image {i}: poor features, GPS fallback.")
+                # Only check AKAZE upfront if SIFT itself is feature-poor
+                sift_poor = (des_s_new is None or len(kp_s_new) < max(4, match_threshold // 2))
+                if sift_poor:
+                    kp_a_new, des_a_new = _ensure_akaze(feat_i)
+                    akaze_poor = (des_a_new is None or len(kp_a_new) < max(4, match_threshold // 2))
+                    if akaze_poor:
+                        print(f"  Image {i}: poor features, GPS fallback.")
+                        nearest, _ = _nearest_placed(i, placed_indices, positions)
+                        if nearest is not None:
+                            exp_dx, exp_dy = _get_gps_pixel_delta(coordinates[nearest], coordinates[i], ref_lat, PPM)
+                            T = np.array([[1, 0, exp_dx], [0, 1, exp_dy], [0, 0, 1]], dtype=np.float64)
+                            placed_H = placed_info[nearest]["H"].dot(T)
+                        else:
+                            placed_H = np.eye(3, dtype=np.float64)
+                        placed_indices.append(i)
+                        placed_info[i] = {"H": placed_H, "pos": positions[i], "gps_fallback": True}
+                        unplaced.remove(i)
+                        placed_in_pass += 1
+                        _grid_add(placed_grid, i, positions[i], cell_size)
+                        _report("placing", len(placed_indices), num_images)
+                        continue
+
+                # Find GPS-close placed images as anchor candidates
+                potential_anchors = []
+                for idx in _grid_candidates(placed_grid, positions[i], cell_size):
+                    dist_m = np.hypot(positions[i][0] - positions[idx][0],
+                                      positions[i][1] - positions[idx][1])
+                    if dist_m < neighbor_radius_m:
+                        potential_anchors.append((idx, dist_m))
+                if not potential_anchors:
+                    for adj in (i - 1, i + 1):
+                        if adj in placed_info:
+                            dist_m = np.hypot(positions[i][0] - positions[adj][0],
+                                              positions[i][1] - positions[adj][1])
+                            if dist_m < NEIGHBOR_RADIUS_M * 1.5:
+                                potential_anchors.append((adj, dist_m))
+                potential_anchors.sort(key=lambda x: x[1])
+                top_anchors = [idx for idx, _ in potential_anchors[:MAX_ANCHORS]]
+
+                best_H_to_map = None
+                best_anchor = None
+                max_inliers = -1
+                valid_anchor_links: List[Tuple[int, np.ndarray, int]] = []
+
+                pass_min = MIN_PLACEMENT_INLIERS_PASS1 if pass_num == 1 else MIN_PLACEMENT_INLIERS
+
+                # Parallel SIFT matching across top anchors (chunked so we can early-exit when strong links are found)
+                def _match_sift_anchor(idx):
+                    kp_s_ref, des_s_ref = img_features[idx][0], img_features[idx][1]
+                    res = _try_link_candidate(
+                        i, idx, h_n, w_n,
+                        kp_s_new, des_s_new, kp_s_ref, des_s_ref,
+                        _thread_sift_matcher(), RATIO_TEST, pass_min, is_float=True,
+                    )
+                    return idx, res
+
+                if not sift_poor and top_anchors:
+                    # First batch: closest MAX_LINKS_PER_IMAGE anchors in parallel
+                    first_batch = top_anchors[:MAX_LINKS_PER_IMAGE]
+                    rest_batch = top_anchors[MAX_LINKS_PER_IMAGE:]
+                    for idx, cand in match_pool.map(_match_sift_anchor, first_batch):
+                        if cand is not None:
+                            H_cand_norm, H_rel, inliers = cand
+                            valid_anchor_links.append((idx, H_rel, inliers))
+                            if inliers > max_inliers:
+                                max_inliers = inliers
+                                best_H_to_map = H_cand_norm
+                                best_anchor = idx
+                    # Only check remaining anchors if we don't already have enough strong links
+                    strong_cnt = sum(1 for _, _, inl in valid_anchor_links if inl >= EARLY_EXIT_INLIERS)
+                    if rest_batch and strong_cnt < MAX_LINKS_PER_IMAGE:
+                        for idx, cand in match_pool.map(_match_sift_anchor, rest_batch):
+                            if cand is not None:
+                                H_cand_norm, H_rel, inliers = cand
+                                valid_anchor_links.append((idx, H_rel, inliers))
+                                if inliers > max_inliers:
+                                    max_inliers = inliers
+                                    best_H_to_map = H_cand_norm
+                                    best_anchor = idx
+
+                # Lazy AKAZE fallback: ONLY run if SIFT failed to place this image
+                if best_H_to_map is None and top_anchors:
+                    kp_a_new, des_a_new = _ensure_akaze(feat_i)
+                    if des_a_new is not None:
+                        for idx in top_anchors[:4]:
+                            kp_a_ref, des_a_ref = _ensure_akaze(img_features[idx])
+                            cand = _try_link_candidate(
+                                i, idx, h_n, w_n,
+                                kp_a_new, des_a_new, kp_a_ref, des_a_ref,
+                                _thread_ham_matcher(), AKAZE_RATIO_TEST, pass_min, is_float=False,
+                            )
+                            if cand is not None:
+                                H_cand_norm, H_rel, inliers = cand
+                                valid_anchor_links.append((idx, H_rel, inliers))
+                                if inliers > max_inliers:
+                                    max_inliers = inliers
+                                    best_H_to_map = H_cand_norm
+                                    best_anchor = idx
+
+                if best_H_to_map is not None:
+                    print(f"  Image {i} placed (anchor={best_anchor}, inliers={max_inliers}, links={len(valid_anchor_links)})")
+                    placed_indices.append(i)
+                    placed_info[i] = {"H": best_H_to_map}
+                    unplaced.remove(i)
+                    placed_in_pass += 1
+                    _grid_add(placed_grid, i, positions[i], cell_size)
+                    valid_anchor_links.sort(key=lambda x: x[2], reverse=True)
+                    for anc_idx, anc_H_rel, anc_inl in valid_anchor_links[:MAX_LINKS_PER_IMAGE]:
+                        placement_links.append((i, anc_idx, anc_H_rel, anc_inl))
+                    _report("placing", len(placed_indices), num_images)
+                    if i < 10 or placed_in_pass % preview_every == 0:
+                        _save_preview(images, placed_indices, placed_info, preview_path)
+
+            if placed_in_pass == 0:
+                print("No more images could be linked. Terminating passes.")
+                break
+            print(f"Finished Pass {pass_num}: placed {placed_in_pass} images.")
+            pass_num += 1
+
+        # GPS fallback for remaining unplaced
+        if unplaced:
+            print(f"GPS fallback for {len(unplaced)} remaining images...")
+            for i in sorted(unplaced):
                 nearest, _ = _nearest_placed(i, placed_indices, positions)
                 if nearest is not None:
-                    exp_dx, exp_dy = _get_gps_pixel_delta(coordinates[nearest], coordinates[i], ref_lat, PPM)
+                    exp_dx, exp_dy = _get_gps_pixel_delta(coordinates[nearest], coordinates[i],
+                                                          ref_lat, PPM)
                     T = np.array([[1, 0, exp_dx], [0, 1, exp_dy], [0, 0, 1]], dtype=np.float64)
                     placed_H = placed_info[nearest]["H"].dot(T)
                 else:
                     placed_H = np.eye(3, dtype=np.float64)
                 placed_indices.append(i)
                 placed_info[i] = {"H": placed_H, "pos": positions[i], "gps_fallback": True}
-                unplaced.remove(i)
-                placed_in_pass += 1
-                _grid_add(placed_grid, i, positions[i], cell_size)
+                print(f"  Image {i} placed by GPS fallback.")
                 _report("placing", len(placed_indices), num_images)
-                continue
+        _save_preview(images, placed_indices, placed_info, preview_path)
 
-            # Find GPS-close placed images as anchor candidates
-            potential_anchors = []
-            for idx in _grid_candidates(placed_grid, positions[i], cell_size):
-                dist_m = np.hypot(positions[i][0] - positions[idx][0],
-                                  positions[i][1] - positions[idx][1])
-                if dist_m < NEIGHBOR_RADIUS_M:
-                    potential_anchors.append((idx, dist_m))
-            if not potential_anchors:
-                for adj in (i - 1, i + 1):
-                    if adj in placed_info:
-                        dist_m = np.hypot(positions[i][0] - positions[adj][0],
-                                          positions[i][1] - positions[adj][1])
-                        if dist_m < NEIGHBOR_RADIUS_M * 1.5:
-                            potential_anchors.append((adj, dist_m))
-            potential_anchors.sort(key=lambda x: x[1])
-
-            best_H_to_map = None
-            best_anchor = None
-            max_inliers = -1
-            valid_anchor_links: List[Tuple[int, np.ndarray, int]] = []
-
-            # Stricter inlier floor in pass 1 -- sparse anchor graph means one bad
-            # seed can propagate to many images; loosen in later passes for harder datasets.
-            pass_min = MIN_PLACEMENT_INLIERS_PASS1 if pass_num == 1 else MIN_PLACEMENT_INLIERS
-
-            for idx, _ in potential_anchors[:MAX_ANCHORS]:
-                kp_s_ref, des_s_ref, kp_a_ref, des_a_ref = img_features[idx]
-
-                # SIFT remains primary matching path (FLANN KD-Tree).
-                candidate = _try_link_candidate(
-                    i, idx, h_n, w_n,
-                    kp_s_new, des_s_new, kp_s_ref, des_s_ref,
-                    sift_matcher, RATIO_TEST, pass_min, is_float=True,
-                )
-                # AKAZE is only a conditional fallback if SIFT can't link this anchor.
-                if candidate is None:
-                    candidate = _try_link_candidate(
-                        i, idx, h_n, w_n,
-                        kp_a_new, des_a_new, kp_a_ref, des_a_ref,
-                        bf_ham, AKAZE_RATIO_TEST, pass_min, is_float=False,
-                    )
-                if candidate is None:
-                    continue
-
-                H_cand_norm, H_rel, inliers = candidate
-                valid_anchor_links.append((idx, H_rel, inliers))
-                if inliers > max_inliers:
-                    max_inliers = inliers
-                    best_H_to_map = H_cand_norm
-                    best_anchor = idx
-
-            if best_H_to_map is not None:
-                print(f"  Image {i} placed (anchor={best_anchor}, inliers={max_inliers}, links={len(valid_anchor_links)})")
-                placed_indices.append(i)
-                placed_info[i] = {"H": best_H_to_map}
-                unplaced.remove(i)
-                placed_in_pass += 1
-                _grid_add(placed_grid, i, positions[i], cell_size)
-                # Keep top valid links (not just best_anchor) to enable multi-leg loop closure
-                valid_anchor_links.sort(key=lambda x: x[2], reverse=True)
-                for anc_idx, anc_H_rel, anc_inl in valid_anchor_links[:MAX_LINKS_PER_IMAGE]:
-                    placement_links.append((i, anc_idx, anc_H_rel, anc_inl))
-                _report("placing", len(placed_indices), num_images)
-                if i < 10 or placed_in_pass % preview_every == 0:
-                    _save_preview(images, placed_indices, placed_info, preview_path)
-
-        if placed_in_pass == 0:
-            print("No more images could be linked. Terminating passes.")
-            break
-        print(f"Finished Pass {pass_num}: placed {placed_in_pass} images.")
-        pass_num += 1
-
-    # GPS fallback for remaining unplaced
-    if unplaced:
-        print(f"GPS fallback for {len(unplaced)} remaining images...")
-        for i in sorted(unplaced):
-            nearest, _ = _nearest_placed(i, placed_indices, positions)
-            if nearest is not None:
-                exp_dx, exp_dy = _get_gps_pixel_delta(coordinates[nearest], coordinates[i],
-                                                      ref_lat, PPM)
-                T = np.array([[1, 0, exp_dx], [0, 1, exp_dy], [0, 0, 1]], dtype=np.float64)
-                placed_H = placed_info[nearest]["H"].dot(T)
-            else:
-                placed_H = np.eye(3, dtype=np.float64)
-            placed_indices.append(i)
-            placed_info[i] = {"H": placed_H, "pos": positions[i], "gps_fallback": True}
-            print(f"  Image {i} placed by GPS fallback.")
-            _report("placing", len(placed_indices), num_images)
-    _save_preview(images, placed_indices, placed_info, preview_path)
-
-    # --- GLOBAL POSE-GRAPH REFINEMENT + CROSS-LEG LOOP CLOSURE ---
-    _report("refining", None, None)
-    print(f"Refining poses globally with {len(placement_links)} placement constraints...")
-    avg_delta = _refine_poses_global(
-        images, placed_indices, placed_info, placement_links,
-        coordinates, ref_lat, PPM,
-    )
-    print(f"  Global pose-graph pass 1 complete (avg delta={avg_delta:.4f})")
-
-    # Discover cross-leg loop closures between spatially overlapping non-adjacent images
-    existing_pairs = {(min(a, b), max(a, b)) for (a, b, _, _) in placement_links}
-    active_for_lc = [
-        idx for idx in placed_indices
-        if idx in placed_info and not placed_info[idx].get("gps_fallback", False)
-    ]
-    solved_centers = {}
-    for idx in active_for_lc:
-        h_i, w_i = images[idx].shape[:2]
-        c_pt = cv2.perspectiveTransform(
-            np.float32([[[w_i * 0.5, h_i * 0.5]]]), placed_info[idx]["H"]
-        )[0][0]
-        solved_centers[idx] = c_pt
-
-    new_lc_links = 0
-    for ii, i in enumerate(active_for_lc):
-        h_i, w_i = images[i].shape[:2]
-        max_sep_px = 0.85 * max(h_i, w_i)
-        cands = []
-        for j in active_for_lc[ii + 1 :]:
-            if abs(i - j) < 3 or (min(i, j), max(i, j)) in existing_pairs:
-                continue
-            d_px = float(np.linalg.norm(solved_centers[i] - solved_centers[j]))
-            if d_px < max_sep_px:
-                cands.append((d_px, j))
-        cands.sort(key=lambda x: x[0])
-        kp_s_i, des_s_i, _, _ = img_features[i]
-        for _, j in cands[:LOOP_CLOSURE_MAX_NEIGHBORS]:
-            kp_s_j, des_s_j, _, _ = img_features[j]
-            cand = _try_link_candidate(
-                i, j, h_i, w_i,
-                kp_s_i, des_s_i, kp_s_j, des_s_j,
-                sift_matcher, RATIO_TEST, LOOP_CLOSURE_MIN_INLIERS, is_float=True,
-            )
-            if cand is not None:
-                _, H_rel, inl = cand
-                placement_links.append((i, j, H_rel, inl))
-                existing_pairs.add((min(i, j), max(i, j)))
-                new_lc_links += 1
-
-    if new_lc_links > 0:
-        avg_delta2 = _refine_poses_global(
+        # --- GLOBAL POSE-GRAPH REFINEMENT + PARALLEL CROSS-LEG LOOP CLOSURE ---
+        _report("refining", None, None)
+        print(f"Refining poses globally with {len(placement_links)} placement constraints...")
+        avg_delta = _refine_poses_global(
             images, placed_indices, placed_info, placement_links,
             coordinates, ref_lat, PPM,
         )
-        print(
-            f"  Loop-closure pass added {new_lc_links} cross-leg link(s) "
-            f"(avg delta={avg_delta2:.4f})"
-        )
-    else:
-        print("  Loop-closure pass: 0 additional cross-leg links needed.")
+        print(f"  Global pose-graph pass 1 complete (avg delta={avg_delta:.4f})")
 
-    # --- GPS FALLBACK RE-ALIGNMENT ---
-    print("Attempting re-alignment of GPS fallback images...")
-    gps_fallbacks = [idx for idx in placed_indices
-                     if placed_info.get(idx, {}).get("gps_fallback", False)]
-    MIN_LOCAL_INLIERS = 12
-    realignment_edges = []  # (idx, j) from successful GPS re-alignment
-    for idx in gps_fallbacks:
-        neighs = sorted(
-            [(j, np.hypot(positions[idx][0] - positions[j][0],
-                          positions[idx][1] - positions[j][1]))
-             for j in placed_indices if j != idx],
-            key=lambda x: x[1]
-        )[:6]
-        for j, _ in neighs:
-            kp_s_new, des_s_new, kp_a_new, des_a_new = img_features[idx]
-            kp_s_ref, des_s_ref, kp_a_ref, des_a_ref = img_features[j]
+        # Discover cross-leg loop closures between spatially overlapping non-adjacent images
+        existing_pairs = {(min(a, b), max(a, b)) for (a, b, _, _) in placement_links}
+        active_for_lc = [
+            idx for idx in placed_indices
+            if idx in placed_info and not placed_info[idx].get("gps_fallback", False)
+        ]
+        solved_centers = {}
+        for idx in active_for_lc:
+            h_i, w_i = images[idx].shape[:2]
+            c_pt = cv2.perspectiveTransform(
+                np.float32([[[w_i * 0.5, h_i * 0.5]]]), placed_info[idx]["H"]
+            )[0][0]
+            solved_centers[idx] = c_pt
 
-            # SIFT primary in re-alignment; AKAZE only if SIFT has no viable matches.
-            good = []
-            use_akaze = False
-            if des_s_new is not None and des_s_ref is not None:
-                good = _knn_good_matches(sift_matcher, des_s_new, des_s_ref, RATIO_TEST, is_float=True)
-            if len(good) < MIN_LOCAL_INLIERS and des_a_new is not None and des_a_ref is not None:
-                good = _knn_good_matches(bf_ham, des_a_new, des_a_ref, AKAZE_RATIO_TEST, is_float=False)
-                use_akaze = True
-            if len(good) < MIN_LOCAL_INLIERS:
-                continue
-
-            if use_akaze:
-                src_pts = np.float32([kp_a_new[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-                dst_pts = np.float32([kp_a_ref[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-            else:
-                src_pts = np.float32([kp_s_new[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-                dst_pts = np.float32([kp_s_ref[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-            M_sim, mask = cv2.estimateAffinePartial2D(
-                src_pts, dst_pts, method=cv2.RANSAC,
-                ransacReprojThreshold=RANSAC_REPROJ)
-            if M_sim is None or mask is None or mask.sum() < MIN_LOCAL_INLIERS:
-                continue
-            H_rel = np.vstack([M_sim, [0, 0, 1]])  # 2×3 → 3×3, no projective row
-            h_idx, w_idx = images[idx].shape[:2]
-            if not (0.5 < _homography_area_ratio(H_rel, w_idx, h_idx) < 2.0):
-                continue
-            H_composed = placed_info[j]["H"].dot(H_rel)
-            # Strip accumulated projective terms from composition — GPS fallback images
-            # have no real perspective distortion; H[2,0]/H[2,1] are numerical artifacts
-            # from H_neighbor's projective row being multiplied through the dot product.
-            H_composed[2, 0] = 0.0
-            H_composed[2, 1] = 0.0
-            if abs(H_composed[2, 2]) > 1e-10:
-                H_composed /= H_composed[2, 2]
-            placed_info[idx]["H"] = H_composed
-            placed_info[idx].pop("gps_fallback", None)
-            print(f"  Re-aligned GPS fallback {idx} to neighbor {j} "
-                  f"(inliers={int(mask.sum())})")
-            realignment_edges.append((idx, j))
-            break
-
-    # --- BRIDGE MATCHING ---
-    # Build full connectivity graph: SIFT links + GPS re-alignment links
-    all_edges = [(i, j) for (i, j, _, _) in placement_links] + realignment_edges
-    adj = {i: set() for i in placed_indices}
-    for a, b in all_edges:
-        if a in adj and b in adj:
-            adj[a].add(b)
-            adj[b].add(a)
-
-    components = _connected_components(placed_indices, adj)
-    main_comp = set(components[0]) if components else set()
-    if components:
-        print(
-            "Connectivity components: "
-            + ", ".join(f"{len(comp)}:{comp}" for comp in components)
-        )
-        if 0 not in main_comp:
-            print(
-                f"  Main component selected by size does not contain image 0; "
-                f"image 0 component size={next((len(c) for c in components if 0 in c), 0)}"
-            )
-
-    secondary_all = [i for i in placed_indices if i not in main_comp]
-    unresolved_secondary_components = []
-    if not ENABLE_BRIDGE_MATCHING:
-        if secondary_all:
-            print(
-                f"Bridge matching disabled: keeping {len(secondary_all)} image(s) "
-                "outside main component for harsh-break filtering."
-            )
-        secondary_all = []
-    if secondary_all:
-        print(f"Bridge matching: {len(secondary_all)} images outside main component...")
-        sec_components = [comp for comp in components if not set(comp).issubset(main_comp)]
-
-        BRIDGE_RADIUS_M = NEIGHBOR_RADIUS_M * 3.0
-        BRIDGE_MIN_INLIERS = 20
-        BRIDGE_MAX_SCALE_C = 3.0   # reject bridges requiring >3x scale correction
-
-        for comp_idx, sec_comp in enumerate(sec_components):
-            sec_set = set(sec_comp)
-            bridge_candidates = []
-            for b in sec_comp:
-                for a in main_comp:
-                    dist = np.hypot(positions[b][0] - positions[a][0],
-                                    positions[b][1] - positions[a][1])
-                    if dist < BRIDGE_RADIUS_M:
-                        bridge_candidates.append((a, b, dist))
-            bridge_candidates.sort(key=lambda x: x[2])
-            print(
-                f"  Secondary component {comp_idx}: size={len(sec_comp)}, "
-                f"images={sec_comp}, bridge candidates={len(bridge_candidates)}"
-            )
-
-            bridge_found = False
-            reject_counts = {
-                "no_descriptors": 0,
-                "few_matches": 0,
-                "few_inliers": 0,
-                "bad_area": 0,
-                "singular": 0,
-                "bad_scale": 0,
-            }
-            best_attempt = None
-            for a, b, _ in bridge_candidates[:30]:
-                kp_s_a, des_s_a, kp_a_a, des_a_a = img_features[a]
-                kp_s_b, des_s_b, kp_a_b, des_a_b = img_features[b]
-
-                # Bridge match uses SIFT first; AKAZE only when SIFT is insufficient.
-                good = []
-                use_akaze = False
-                if des_s_a is not None and des_s_b is not None:
-                    good = _knn_good_matches(sift_matcher, des_s_b, des_s_a, RATIO_TEST, is_float=True)
-                if len(good) < BRIDGE_MIN_INLIERS and des_a_a is not None and des_a_b is not None:
-                    good = _knn_good_matches(bf_ham, des_a_b, des_a_a, AKAZE_RATIO_TEST, is_float=False)
-                    use_akaze = True
-                if len(good) < BRIDGE_MIN_INLIERS:
-                    if des_s_a is None or des_s_b is None:
-                        reject_counts["no_descriptors"] += 1
-                    else:
-                        reject_counts["few_matches"] += 1
-                    if best_attempt is None or len(good) > best_attempt[0]:
-                        best_attempt = (len(good), a, b, 0, None)
+        lc_jobs = []
+        for ii, i in enumerate(active_for_lc):
+            h_i, w_i = images[i].shape[:2]
+            max_sep_px = 0.85 * max(h_i, w_i)
+            cands = []
+            for j in active_for_lc[ii + 1 :]:
+                if abs(i - j) < 3 or (min(i, j), max(i, j)) in existing_pairs:
                     continue
+                d_px = float(np.linalg.norm(solved_centers[i] - solved_centers[j]))
+                if d_px < max_sep_px:
+                    cands.append((d_px, j))
+            cands.sort(key=lambda x: x[0])
+            for _, j in cands[:LOOP_CLOSURE_MAX_NEIGHBORS]:
+                pair_key = (min(i, j), max(i, j))
+                if pair_key not in existing_pairs:
+                    existing_pairs.add(pair_key)
+                    lc_jobs.append((i, j))
 
+        def _check_lc_pair(pair):
+            i, j = pair
+            h_i, w_i = images[i].shape[:2]
+            kp_s_i, des_s_i = img_features[i][0], img_features[i][1]
+            kp_s_j, des_s_j = img_features[j][0], img_features[j][1]
+            cand = _try_link_candidate(
+                i, j, h_i, w_i,
+                kp_s_i, des_s_i, kp_s_j, des_s_j,
+                _thread_sift_matcher(), RATIO_TEST, LOOP_CLOSURE_MIN_INLIERS, is_float=True,
+            )
+            if cand is None:
+                return None
+            _, H_rel, inl = cand
+            # Stricter geometry checks for cross-leg loop closures so repetitive terrain
+            # cannot inject false scale/rotation constraints into the pose graph.
+            area_r = _homography_area_ratio(H_rel, w_i, h_i)
+            if not (0.75 <= area_r <= 1.33):
+                return None
+            rot_d = abs(np.degrees(np.arctan2(H_rel[1, 0], H_rel[0, 0])))
+            if rot_d > 12.0:
+                return None
+            pred_c = cv2.perspectiveTransform(
+                np.float32([[[w_i * 0.5, h_i * 0.5]]]), placed_info[j]["H"].dot(H_rel)
+            )[0][0]
+            if float(np.linalg.norm(pred_c - solved_centers[i])) > 0.35 * max(h_i, w_i):
+                return None
+            return (i, j, H_rel, inl)
+
+        new_lc_links = 0
+        if lc_jobs:
+            for res in match_pool.map(_check_lc_pair, lc_jobs):
+                if res is not None:
+                    placement_links.append(res)
+                    new_lc_links += 1
+
+        if new_lc_links > 0:
+            avg_delta2 = _refine_poses_global(
+                images, placed_indices, placed_info, placement_links,
+                coordinates, ref_lat, PPM,
+            )
+            print(
+                f"  Loop-closure pass added {new_lc_links} cross-leg link(s) "
+                f"(avg delta={avg_delta2:.4f})"
+            )
+        else:
+            print("  Loop-closure pass: 0 additional cross-leg links needed.")
+
+        # --- GPS FALLBACK RE-ALIGNMENT (pick BEST neighbor, not first!) ---
+        print("Attempting re-alignment of GPS fallback images...")
+        gps_fallbacks = [idx for idx in placed_indices
+                         if placed_info.get(idx, {}).get("gps_fallback", False)]
+        MIN_LOCAL_INLIERS = 25
+        realignment_edges = []  # (idx, j) from successful GPS re-alignment
+        for idx in gps_fallbacks:
+            # Prefer non-fallback neighbors slightly when sorting by distance
+            neighs = sorted(
+                [(j, np.hypot(positions[idx][0] - positions[j][0],
+                              positions[idx][1] - positions[j][1]))
+                 for j in placed_indices if j != idx],
+                key=lambda x: x[1]
+            )[:6]
+            h_idx, w_idx = images[idx].shape[:2]
+            feat_idx = img_features[idx]
+            kp_s_new, des_s_new = feat_idx[0], feat_idx[1]
+
+            def _eval_realign(j):
+                kp_s_ref, des_s_ref = img_features[j][0], img_features[j][1]
+                good = _knn_good_matches(_thread_sift_matcher(), des_s_new, des_s_ref, RATIO_TEST, is_float=True)
+                use_akaze = False
+                if len(good) < MIN_LOCAL_INLIERS:
+                    kp_a_new, des_a_new = _ensure_akaze(feat_idx)
+                    kp_a_ref, des_a_ref = _ensure_akaze(img_features[j])
+                    good = _knn_good_matches(_thread_ham_matcher(), des_a_new, des_a_ref, AKAZE_RATIO_TEST, is_float=False)
+                    use_akaze = True
+                if len(good) < MIN_LOCAL_INLIERS:
+                    return None
                 if use_akaze:
-                    src_pts = np.float32([kp_a_b[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-                    dst_pts = np.float32([kp_a_a[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+                    kp_a_new, _ = _ensure_akaze(feat_idx)
+                    kp_a_ref, _ = _ensure_akaze(img_features[j])
+                    src_pts = np.float32([kp_a_new[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+                    dst_pts = np.float32([kp_a_ref[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
                 else:
-                    src_pts = np.float32([kp_s_b[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-                    dst_pts = np.float32([kp_s_a[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+                    src_pts = np.float32([kp_s_new[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+                    dst_pts = np.float32([kp_s_ref[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
                 M_sim, mask = cv2.estimateAffinePartial2D(
                     src_pts, dst_pts, method=cv2.RANSAC,
                     ransacReprojThreshold=RANSAC_REPROJ)
-                inliers = int(mask.sum()) if mask is not None else 0
-                if best_attempt is None or len(good) > best_attempt[0] or inliers > best_attempt[3]:
-                    best_attempt = (len(good), a, b, inliers, "AKAZE" if use_akaze else "SIFT")
-                if M_sim is None or mask is None or inliers < BRIDGE_MIN_INLIERS:
-                    reject_counts["few_inliers"] += 1
-                    continue
+                if M_sim is None or mask is None:
+                    return None
+                inliers = int(mask.sum())
+                if inliers < MIN_LOCAL_INLIERS:
+                    return None
                 H_rel = np.vstack([M_sim, [0, 0, 1]])
-                h_b, w_b = images[b].shape[:2]
-                # Wider area ratio — bridge may span large scale difference
-                if not (0.1 < _homography_area_ratio(H_rel, w_b, h_b) < 10.0):
-                    reject_counts["bad_area"] += 1
-                    continue
-                # C maps secondary component into main:
-                # new_H_b = H_a · H_rel ; C = new_H_b · inv(old_H_b)
-                new_H_b = placed_info[a]["H"].dot(H_rel)
-                new_H_b[2, 0] = 0.0
-                new_H_b[2, 1] = 0.0
-                if abs(new_H_b[2, 2]) > 1e-10:
-                    new_H_b /= new_H_b[2, 2]
-                old_H_b = placed_info[b]["H"]
-                try:
-                    C = new_H_b.dot(np.linalg.inv(old_H_b))
-                except np.linalg.LinAlgError:
-                    reject_counts["singular"] += 1
-                    continue
-                C[2, 0] = 0.0
-                C[2, 1] = 0.0
-                if abs(C[2, 2]) > 1e-10:
-                    C /= C[2, 2]
-                scale_C = np.linalg.norm(C[:2, 0])
-                # Reject bridges requiring an implausible scale correction —
-                # scale_C >> 1 means the images don't actually overlap.
-                if not (1.0 / BRIDGE_MAX_SCALE_C < scale_C < BRIDGE_MAX_SCALE_C):
-                    reject_counts["bad_scale"] += 1
-                    continue
-                print(f"  Bridge (comp {comp_idx}): img {b} -> img {a}, "
-                      f"inliers={inliers}, scale_C={scale_C:.3f}")
-                main_comp.update(sec_set)
-                for i in sec_comp:
-                    H_new = C.dot(placed_info[i]["H"])
-                    H_new[2, 0] = 0.0
-                    H_new[2, 1] = 0.0
-                    if abs(H_new[2, 2]) > 1e-10:
-                        H_new /= H_new[2, 2]
-                    placed_info[i]["H"] = H_new
-                bridge_found = True
-                break
+                if not (0.65 < _homography_area_ratio(H_rel, w_idx, h_idx) < 1.55):
+                    return None
+                rot_d = abs(np.degrees(np.arctan2(H_rel[1, 0], H_rel[0, 0])))
+                if rot_d > 18.0:
+                    return None
+                return (inliers, j, H_rel)
 
-            if not bridge_found:
-                print(f"  No bridge for secondary component {comp_idx} "
-                      f"({len(sec_comp)} images)")
-                print(f"    Bridge reject summary: {reject_counts}")
-                if best_attempt is not None:
-                    good_n, a, b, inliers, method = best_attempt
-                    print(
-                        f"    Best bridge attempt: img {b} -> img {a}, "
-                        f"method={method}, matches={good_n}, inliers={inliers}"
-                    )
-                unresolved_secondary_components.append(sec_comp)
+            best_realign = None
+            for res in match_pool.map(_eval_realign, [j for j, _ in neighs]):
+                if res is not None:
+                    if best_realign is None or res[0] > best_realign[0]:
+                        best_realign = res
+
+            if best_realign is not None:
+                best_inl, j, H_rel = best_realign
+                H_composed = placed_info[j]["H"].dot(H_rel)
+                H_composed[2, 0] = 0.0
+                H_composed[2, 1] = 0.0
+                if abs(H_composed[2, 2]) > 1e-10:
+                    H_composed /= H_composed[2, 2]
+                placed_info[idx]["H"] = H_composed
+                placed_info[idx].pop("gps_fallback", None)
+                print(f"  Re-aligned GPS fallback {idx} to neighbor {j} (inliers={best_inl})")
+                realignment_edges.append((idx, j))
+
+        # --- BRIDGE MATCHING (pick BEST valid bridge + stricter scale/rotation guard) ---
+        all_edges = [(i, j) for (i, j, _, _) in placement_links] + realignment_edges
+        adj = {i: set() for i in placed_indices}
+        for a, b in all_edges:
+            if a in adj and b in adj:
+                adj[a].add(b)
+                adj[b].add(a)
+
+        components = _connected_components(placed_indices, adj)
+        main_comp = set(components[0]) if components else set()
+        if components:
+            print(
+                "Connectivity components: "
+                + ", ".join(f"{len(comp)}:{comp}" for comp in components)
+            )
+            if 0 not in main_comp:
+                print(
+                    f"  Main component selected by size does not contain image 0; "
+                    f"image 0 component size={next((len(c) for c in components if 0 in c), 0)}"
+                )
+
+        secondary_all = [i for i in placed_indices if i not in main_comp]
+        unresolved_secondary_components = []
+        if not ENABLE_BRIDGE_MATCHING:
+            if secondary_all:
+                print(
+                    f"Bridge matching disabled: keeping {len(secondary_all)} image(s) "
+                    "outside main component for harsh-break filtering."
+                )
+            secondary_all = []
+        if secondary_all:
+            print(f"Bridge matching: {len(secondary_all)} images outside main component...")
+            sec_components = [comp for comp in components if not set(comp).issubset(main_comp)]
+
+            BRIDGE_RADIUS_M = NEIGHBOR_RADIUS_M * 3.0
+            BRIDGE_MIN_INLIERS = 35
+            BRIDGE_MAX_SCALE_C = 1.45  # reject implausible scale warps (>45% shrink/stretch)
+
+            for comp_idx, sec_comp in enumerate(sec_components):
+                sec_set = set(sec_comp)
+                bridge_candidates = []
+                for b in sec_comp:
+                    for a in main_comp:
+                        dist = np.hypot(positions[b][0] - positions[a][0],
+                                        positions[b][1] - positions[a][1])
+                        if dist < BRIDGE_RADIUS_M:
+                            bridge_candidates.append((a, b, dist))
+                bridge_candidates.sort(key=lambda x: x[2])
+                print(
+                    f"  Secondary component {comp_idx}: size={len(sec_comp)}, "
+                    f"images={sec_comp}, bridge candidates={len(bridge_candidates)}"
+                )
+
+                reject_counts = {
+                    "no_descriptors": 0,
+                    "few_matches": 0,
+                    "few_inliers": 0,
+                    "bad_area": 0,
+                    "bad_rot": 0,
+                    "singular": 0,
+                    "bad_scale": 0,
+                }
+                best_attempt = None
+                best_bridge = None  # (inliers, a, b, C, scale_C)
+
+                def _eval_bridge(ab):
+                    a, b = ab
+                    kp_s_a, des_s_a = img_features[a][0], img_features[a][1]
+                    kp_s_b, des_s_b = img_features[b][0], img_features[b][1]
+                    good = []
+                    use_akaze = False
+                    if des_s_a is not None and des_s_b is not None:
+                        good = _knn_good_matches(_thread_sift_matcher(), des_s_b, des_s_a, RATIO_TEST, is_float=True)
+                    if len(good) < BRIDGE_MIN_INLIERS:
+                        kp_a_a, des_a_a = _ensure_akaze(img_features[a])
+                        kp_a_b, des_a_b = _ensure_akaze(img_features[b])
+                        if des_a_a is not None and des_a_b is not None:
+                            good = _knn_good_matches(_thread_ham_matcher(), des_a_b, des_a_a, AKAZE_RATIO_TEST, is_float=False)
+                            use_akaze = True
+                    if len(good) < BRIDGE_MIN_INLIERS:
+                        reason = "no_descriptors" if (des_s_a is None or des_s_b is None) else "few_matches"
+                        return ("reject", reason, (len(good), a, b, 0, None))
+                    if use_akaze:
+                        kp_a_a, _ = _ensure_akaze(img_features[a])
+                        kp_a_b, _ = _ensure_akaze(img_features[b])
+                        src_pts = np.float32([kp_a_b[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+                        dst_pts = np.float32([kp_a_a[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+                    else:
+                        src_pts = np.float32([kp_s_b[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+                        dst_pts = np.float32([kp_s_a[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+                    M_sim, mask = cv2.estimateAffinePartial2D(
+                        src_pts, dst_pts, method=cv2.RANSAC,
+                        ransacReprojThreshold=RANSAC_REPROJ)
+                    inliers = int(mask.sum()) if mask is not None else 0
+                    attempt = (len(good), a, b, inliers, "AKAZE" if use_akaze else "SIFT")
+                    if M_sim is None or mask is None or inliers < BRIDGE_MIN_INLIERS:
+                        return ("reject", "few_inliers", attempt)
+                    H_rel = np.vstack([M_sim, [0, 0, 1]])
+                    h_b, w_b = images[b].shape[:2]
+                    if not (0.5 < _homography_area_ratio(H_rel, w_b, h_b) < 2.0):
+                        return ("reject", "bad_area", attempt)
+                    rot_d = abs(np.degrees(np.arctan2(H_rel[1, 0], H_rel[0, 0])))
+                    if rot_d > 20.0:
+                        return ("reject", "bad_rot", attempt)
+                    new_H_b = placed_info[a]["H"].dot(H_rel)
+                    new_H_b[2, 0] = 0.0
+                    new_H_b[2, 1] = 0.0
+                    if abs(new_H_b[2, 2]) > 1e-10:
+                        new_H_b /= new_H_b[2, 2]
+                    old_H_b = placed_info[b]["H"]
+                    try:
+                        C = new_H_b.dot(np.linalg.inv(old_H_b))
+                    except np.linalg.LinAlgError:
+                        return ("reject", "singular", attempt)
+                    C[2, 0] = 0.0
+                    C[2, 1] = 0.0
+                    if abs(C[2, 2]) > 1e-10:
+                        C /= C[2, 2]
+                    scale_C = float(np.linalg.norm(C[:2, 0]))
+                    if not (1.0 / BRIDGE_MAX_SCALE_C < scale_C < BRIDGE_MAX_SCALE_C):
+                        return ("reject", "bad_scale", attempt)
+                    return ("ok", (inliers, a, b, C, scale_C), attempt)
+
+                top_bridge_pairs = [(a, b) for a, b, _ in bridge_candidates[:24]]
+                for status, payload, attempt in match_pool.map(_eval_bridge, top_bridge_pairs):
+                    if best_attempt is None or attempt[3] > best_attempt[3] or (attempt[3] == best_attempt[3] and attempt[0] > best_attempt[0]):
+                        best_attempt = attempt
+                    if status == "reject":
+                        reject_counts[payload] += 1
+                    else:
+                        if best_bridge is None or payload[0] > best_bridge[0]:
+                            best_bridge = payload
+
+                if best_bridge is not None:
+                    inliers, a, b, C, scale_C = best_bridge
+                    print(f"  Bridge (comp {comp_idx}): img {b} -> img {a}, "
+                          f"inliers={inliers}, scale_C={scale_C:.3f}")
+                    main_comp.update(sec_set)
+                    for i in sec_comp:
+                        H_new = C.dot(placed_info[i]["H"])
+                        H_new[2, 0] = 0.0
+                        H_new[2, 1] = 0.0
+                        if abs(H_new[2, 2]) > 1e-10:
+                            H_new /= H_new[2, 2]
+                        placed_info[i]["H"] = H_new
+                else:
+                    print(f"  No bridge for secondary component {comp_idx} "
+                          f"({len(sec_comp)} images)")
+                    print(f"    Bridge reject summary: {reject_counts}")
+                    if best_attempt is not None:
+                        good_n, a, b, inliers, method = best_attempt
+                        print(
+                            f"    Best bridge attempt: img {b} -> img {a}, "
+                            f"method={method}, matches={good_n}, inliers={inliers}"
+                        )
+                    unresolved_secondary_components.append(sec_comp)
+    finally:
+        match_pool.shutdown(wait=True)
 
     # Remove GPS-fallback artifacts using a harsh-break detector instead of
     # forcing explicit bridge connections across disconnected components.
@@ -1221,14 +1340,36 @@ def _apply_harsh_break_removal(
 # Assembly: Voronoi seam finding + Laplacian pyramid blending
 # ---------------------------------------------------------------------------
 
+def _tile_bounds_for_image(img_shape, H_canvas, canvas_w, canvas_h, margin=64, align=16):
+    """Compute aligned (x1, y1, x2, y2) bounding box of a warped image on the canvas."""
+    h, w = img_shape[:2]
+    corners = np.float32([[0, 0], [0, h], [w, h], [w, 0]]).reshape(-1, 1, 2)
+    dst = cv2.perspectiveTransform(corners, H_canvas).reshape(-1, 2)
+    if not np.all(np.isfinite(dst)):
+        return None
+    x1 = (max(0, int(math.floor(float(dst[:, 0].min()))) - margin) // align) * align
+    y1 = (max(0, int(math.floor(float(dst[:, 1].min()))) - margin) // align) * align
+    x2 = min(canvas_w, ((int(math.ceil(float(dst[:, 0].max()))) + margin + align - 1) // align) * align)
+    y2 = min(canvas_h, ((int(math.ceil(float(dst[:, 1].max()))) + margin + align - 1) // align) * align)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
 def _warp_and_dist(args):
-    """Warp one image and compute its coverage distance map (runs in thread pool)."""
-    idx, img, H_canvas, canvas_w, canvas_h = args
-    warped = cv2.warpPerspective(img, H_canvas, (canvas_w, canvas_h),
+    """Warp one image into its tight bounding box and compute its coverage distance map."""
+    i, img, H_canvas, canvas_w, canvas_h = args
+    bounds = _tile_bounds_for_image(img.shape, H_canvas, canvas_w, canvas_h, margin=8, align=1)
+    if bounds is None:
+        return i, None, None
+    x1, y1, x2, y2 = bounds
+    tw, th = x2 - x1, y2 - y1
+    T_shift = np.array([[1.0, 0.0, -x1], [0.0, 1.0, -y1], [0.0, 0.0, 1.0]], dtype=np.float64)
+    warped = cv2.warpPerspective(img, T_shift.dot(H_canvas), (tw, th),
                                  borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     mask = np.any(warped > 10, axis=2).astype(np.uint8)
     dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
-    return dist  # return dist only; warped is re-computed in phase 2
+    return i, bounds, dist
 
 
 def _warp_at_scale(args):
@@ -1370,19 +1511,23 @@ def _assemble_blended_map(images, placed_indices, placed_info):
     # Pre-compute canvas homographies for all images
     H_canvases = [T.dot(placed_info[idx]["H"]) for idx in placed_indices]
 
-    # --- Phase 1: Build Voronoi label map (parallel warp+dist) ---
+    # --- Phase 1: Build Voronoi label map (parallel cropped warp+dist) ---
     print(f"Computing Voronoi seam labels ({NUM_WORKERS} workers)...")
     label_map = np.full((canvas_h, canvas_w), -1, dtype=np.int32)
     dist_map = np.zeros((canvas_h, canvas_w), dtype=np.float32)
 
-    warp_args = [(idx, images[idx], H_canvases[i], canvas_w, canvas_h)
+    warp_args = [(i, images[idx], H_canvases[i], canvas_w, canvas_h)
                  for i, idx in enumerate(placed_indices)]
 
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        for i, dist in enumerate(executor.map(_warp_and_dist, warp_args)):
-            update = dist > dist_map
-            dist_map[update] = dist[update]
-            label_map[update] = i
+        for i, bounds, dist in executor.map(_warp_and_dist, warp_args):
+            if bounds is None or dist is None:
+                continue
+            x1, y1, x2, y2 = bounds
+            sub_dist = dist_map[y1:y2, x1:x2]
+            update = dist > sub_dist
+            sub_dist[update] = dist[update]
+            label_map[y1:y2, x1:x2][update] = i
     del dist_map
 
     # --- Gain compensation: estimate exposure correction from actual overlaps ---
@@ -1396,54 +1541,80 @@ def _assemble_blended_map(images, placed_indices, placed_info):
             f"  Gains range {float(gains.min()):.3f}..{float(gains.max()):.3f}"
         )
 
-    # --- Phase 2: Laplacian pyramid blend (streaming accumulator) ---
-    print(f"Building {LAPLACIAN_LEVELS}-level Laplacian pyramid accumulator...")
+    # --- Phase 2: Cropped parallel Laplacian pyramid blend ---
+    print(f"Building {LAPLACIAN_LEVELS}-level Laplacian pyramid accumulator ({NUM_WORKERS} workers, tile-cropped)...")
 
-    # Determine level shapes by pyrDown-ing a dummy
-    dummy = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    # Determine global level shapes matching cv2.pyrDown
     level_shapes = []
-    cur = dummy
+    ch, cw = canvas_h, canvas_w
     for _ in range(LAPLACIAN_LEVELS):
-        level_shapes.append(cur.shape)
-        cur = cv2.pyrDown(cur)
-    del dummy, cur
+        level_shapes.append((ch, cw))
+        ch, cw = (ch + 1) // 2, (cw + 1) // 2
 
-    # Allocate float32 accumulators for each pyramid level (3-channel)
-    # and single-channel weight accumulators for normalization
     accum = [np.zeros((*sh, 3), dtype=np.float32) for sh in level_shapes]
     weight_accum = [np.zeros(sh, dtype=np.float32) for sh in level_shapes]
 
-    for i, idx in enumerate(placed_indices):
-        warped = cv2.warpPerspective(images[idx], H_canvases[i], (canvas_w, canvas_h),
-                                     borderMode=cv2.BORDER_CONSTANT, borderValue=0
-                                     ).astype(np.float32)
+    align = 1 << (LAPLACIAN_LEVELS - 1)
+    tile_margin = max(64, align * 4)
 
-        # Apply per-image gain correction
+    def _blend_one_tile(i):
+        idx = placed_indices[i]
+        bounds = _tile_bounds_for_image(
+            images[idx].shape, H_canvases[i], canvas_w, canvas_h,
+            margin=tile_margin, align=align,
+        )
+        if bounds is None:
+            return None
+        x1, y1, x2, y2 = bounds
+        tw, th = x2 - x1, y2 - y1
+        # Fast skip if Voronoi never assigned any pixels to this image
+        voronoi_mask = (label_map[y1:y2, x1:x2] == i)
+        if not np.any(voronoi_mask):
+            return None
+
+        T_shift = np.array([[1.0, 0.0, -x1], [0.0, 1.0, -y1], [0.0, 0.0, 1.0]], dtype=np.float64)
+        warped = cv2.warpPerspective(
+            images[idx], T_shift.dot(H_canvases[i]), (tw, th),
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        ).astype(np.float32)
         warped *= gains[i]
 
-        # Feathered Voronoi weight: Gaussian-blur the binary mask to soften seam edges
-        voronoi_w = (label_map == i).astype(np.float32)
+        voronoi_w = voronoi_mask.astype(np.float32)
         if VORONOI_FEATHER_SIGMA > 0:
             voronoi_w = cv2.GaussianBlur(voronoi_w, (0, 0), float(VORONOI_FEATHER_SIGMA))
 
-        # Build pyramids
-        lp = _build_laplacian_pyramid(warped, LAPLACIAN_LEVELS, level_shapes)
-        del warped
-        gp_w = _build_gaussian_pyramid(voronoi_w, LAPLACIAN_LEVELS, level_shapes)
-        del voronoi_w
+        tile_shapes = []
+        sh_h, sh_w = th, tw
+        for _ in range(LAPLACIAN_LEVELS):
+            tile_shapes.append((sh_h, sh_w))
+            sh_h, sh_w = (sh_h + 1) // 2, (sh_w + 1) // 2
 
-        # Accumulate weighted Laplacian and weight sum for normalization
-        for lvl in range(LAPLACIAN_LEVELS):
-            lh, lw = level_shapes[lvl]
-            w_2d = gp_w[lvl][:lh, :lw]
-            accum[lvl] += lp[lvl][:lh, :lw] * w_2d[:, :, np.newaxis]
-            weight_accum[lvl] += w_2d
+        lp = _build_laplacian_pyramid(warped, LAPLACIAN_LEVELS, tile_shapes)
+        gp_w = _build_gaussian_pyramid(voronoi_w, LAPLACIAN_LEVELS, tile_shapes)
+        weighted_lp = [lp[lvl] * gp_w[lvl][:, :, np.newaxis] for lvl in range(LAPLACIAN_LEVELS)]
+        return (x1, y1, weighted_lp, gp_w)
 
-        del lp, gp_w
-        gc.collect()
-
-        if (i + 1) % 50 == 0:
-            print(f"  Blended {i+1}/{len(placed_indices)} images...")
+    # Stream in small batches of NUM_WORKERS so peak RAM stays tiny while saturating CPU cores
+    blended_cnt = 0
+    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        for batch_start in range(0, len(placed_indices), NUM_WORKERS):
+            batch_ids = list(range(batch_start, min(batch_start + NUM_WORKERS, len(placed_indices))))
+            for tile_res in executor.map(_blend_one_tile, batch_ids):
+                blended_cnt += 1
+                if tile_res is not None:
+                    x1, y1, weighted_lp, gp_w = tile_res
+                    for lvl in range(LAPLACIAN_LEVELS):
+                        gx = x1 >> lvl
+                        gy = y1 >> lvl
+                        gl_h, gl_w = level_shapes[lvl]
+                        w_2d = gp_w[lvl]
+                        lh = min(w_2d.shape[0], gl_h - gy)
+                        lw = min(w_2d.shape[1], gl_w - gx)
+                        if lh > 0 and lw > 0:
+                            accum[lvl][gy : gy + lh, gx : gx + lw] += weighted_lp[lvl][:lh, :lw]
+                            weight_accum[lvl][gy : gy + lh, gx : gx + lw] += w_2d[:lh, :lw]
+                if blended_cnt % 50 == 0:
+                    print(f"  Blended {blended_cnt}/{len(placed_indices)} images...")
 
     del label_map
 
